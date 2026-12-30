@@ -114,6 +114,8 @@ $cfg = '.\examples\game.local.json'
 
 在 Windows 原生 Clang 工具链中，响应文件若丢失反斜杠，可用 `--rsp-quoting=windows` 验证路径解析。LLD 从第三方静态库挑出额外的 `main` 时，优先把应用对象文件列表放到静态库前面。遇到 Swift 兼容库缺失，检查对应版本的 [Swift 工具链](https://www.swift.org/install/macos/) 中 `usr/lib/swift/iphoneos` 的归档，确认包含目标 arm64 符号，再添加库搜索路径。只复制 iPhoneOS SDK 可能缺少这些文件。
 
+使用 AOT 框架或运行时动态查找符号时，还要核对主程序的导出表。Windows 的 LLD 23 实测中，同一个静态库先按普通路径传入，再用 `-Wl,-force_load,<库路径>` 传入，部分运行时入口没有被保留。只传强制加载项，或将它放在普通库之前，均能保留测试入口。可用 `llvm-objdump --macho --exports-trie` 分别读取原开发版和候选程序，逐项比较项目要求的导出名称。只看链接退出码和框架数量会漏掉这种差异。
+
 大型 UE 工程生成 dSYM 时可能占用大量内存。可先用 `dsymutil --linker classic -j 1`，或用 `--dump-debug-map` 导出链接记录，保留原二进制路径、架构和所需模块的完整对象条目，再用 `dsymutil -y --linker classic -j 1 --verify-dwarf=output` 生成部分符号。记录选取的模块，在本机验证实际要用的断点。UUID 相同不能保证每个模块都有源码行号。
 
 内置 UE 入口选择 UBT 的 `.exe` 或 `dotnet + .dll`，传入 iOS arm64、`-ForceDebugInfo` 和子进程 SDK 环境。可用 `ubt`、`dotnet` 覆盖自动发现。**要求引擎已有 Windows 本地 iOS 工具链支持**，普通 UBT 可能仍请求远程构建。XCodeCross 不会自动修改引擎、同步项目、烘焙资源或推断项目私有参数。未适配时使用构建系统提供的产物，或显式接入项目已有的 Windows 构建程序。
