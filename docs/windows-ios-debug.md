@@ -5,6 +5,7 @@
 | 已有条件 | 起点 | 可以跳过 |
 | --- | --- | --- |
 | 手机已有可调试的 App，本地有同一构建的 Mach-O 和 dSYM | `offline → status → check → smoke` | 下载、编译、打包和重签 |
+| 手机已有开发版，只修改了主程序 | [仅更新代码示例](../examples/ios-code-update.json)　`offline → code-update --dry-run → code-update → smoke` | 整包上传、资源同步和框架重签。新主程序仍要开发签名 |
 | 有开发 IPA 和匹配 dSYM | [已有包示例](../examples/ios-prebuilt.json)　`extract → offline` | 编译。签名已符合条件时直接 `install` |
 | 有原生 Xcode 工程 | [可运行样例](../examples/ios-native.json)　`build → symbols → offline` | 取包和替换主程序 |
 | 有项目包体，想替换 UE 主程序 | [独立引擎示例](../examples/ios-ue.json)　`build → symbols → stage` | 已有匹配的新主程序和 dSYM 时跳过前两步 |
@@ -109,6 +110,12 @@ $cfg = '.\examples\game.local.json'
 
 `project` 指向实际 `.uproject`，`engine_root` 可以是包含 `Engine` 的根目录或 `Engine` 自身。两者可在不同仓库、worktree 或磁盘。`target` 取自项目的构建目标，`executable` 取自 App 的 `CFBundleExecutable`，两者不必相同。`configuration` 默认 `Development`，可加 `build_args` 数组。`binary` 和 `dsym` 独立指向本次构建实际产物，不能根据版本号推断 UUID。
 
+复用外部 IPA 时先看随包构建记录，逐项核对项目和引擎版本、Target、地区、可选 SDK、脚本运行时、插件和 AOT 配置。有的工程默认启用发行 SDK，测试包却没有打入对应的动态框架。即使 Windows 链接成功，这种程序也可能无法启动。按原包调整项目已有的构建参数，重新检查主程序实际加载的框架。个人团队不具备某些内存权限时，还要检查运行时是否支持对应的地址空间配置。修改涉及 ABI 的选项时，要配套切换头文件、宏和静态库。
+
+在 Windows 原生 Clang 工具链中，响应文件若丢失反斜杠，可用 `--rsp-quoting=windows` 验证路径解析。LLD 从第三方静态库挑出额外的 `main` 时，优先把应用对象文件列表放到静态库前面。遇到 Swift 兼容库缺失，检查对应版本的 [Swift 工具链](https://www.swift.org/install/macos/) 中 `usr/lib/swift/iphoneos` 的归档，确认包含目标 arm64 符号，再添加库搜索路径。只复制 iPhoneOS SDK 可能缺少这些文件。
+
+大型 UE 工程生成 dSYM 时可能占用大量内存。可先用 `dsymutil --linker classic -j 1`，或用 `--dump-debug-map` 导出链接记录，保留原二进制路径、架构和所需模块的完整对象条目，再用 `dsymutil -y --linker classic -j 1 --verify-dwarf=output` 生成部分符号。记录选取的模块，在本机验证实际要用的断点。UUID 相同不能保证每个模块都有源码行号。
+
 内置 UE 入口选择 UBT 的 `.exe` 或 `dotnet + .dll`，传入 iOS arm64、`-ForceDebugInfo` 和子进程 SDK 环境。可用 `ubt`、`dotnet` 覆盖自动发现。**要求引擎已有 Windows 本地 iOS 工具链支持**，普通 UBT 可能仍请求远程构建。XCodeCross 不会自动修改引擎、同步项目、烘焙资源或推断项目私有参数。未适配时使用构建系统提供的产物，或显式接入项目已有的 Windows 构建程序。
 
 ```json
@@ -172,6 +179,72 @@ $cfg = '.\examples\game.local.json'
 静态预检无法代替系统最终验签。`--allow-adhoc` 只适用于本地结构检查。若 `rcodesign` 报 PFX 密码错误，先在本机核对密码文件和 P12 导出工具的兼容性。不要把密码或证书发到聊天或仓库。
 
 仅保留描述文件允许且项目需要的能力。改 ID 或移除推送、App Groups、钥匙串共享等能力会影响对应功能。内嵌 framework 和 dylib 需要与主 App 一起重签。Ad hoc 本地签名不能为普通 iPhone 提供开发授权。
+
+### 只更新已安装开发版的主程序（实验性）
+
+适用于已经装好、允许调试的开发版。只改 C++ 时，保留同一应用身份、内嵌框架、资源和有效描述文件，重新链接主程序并生成配套 dSYM。新主程序仍须使用该描述文件授权的开发证书签名。若 QA 分发版与个人开发版的 `application-identifier` 不同，不能用这个操作跨团队覆盖。[Apple 的升级身份要求](https://developer.apple.com/library/archive/technotes/tn2319/_index.html)
+
+保留**实际安装版本签名后**的 `Info.plist`、`embedded.mobileprovision` 和 `_CodeSignature/CodeResources`，按相对路径放进独立的 `baseline_app` 目录。签装工具可能改写包名或重新签名嵌套框架，签名前的 IPA 不能当作这份基线。续签或其他工具覆盖安装后重新核对它。
+
+复制 [ios-code-update.json](../examples/ios-code-update.json) 为 `examples/ios-code-update.local.json`。配置 `signed_app` 指向已签名的 `.app` 目录，`binary` 和 `dsym` 指向本轮构建产物，`installed_bundle_id` 填手机上的完整 ID。两份目录中的 `Info.plist` 必须逐字节一致。默认也要求描述文件完全相同。把开发签名后的主程序和这三份元数据按包内相对路径放入 `signed_app` 即可，无需再复制资源或框架。
+
+`CodeResources` 允许 plist 编码不同。部分签名工具会把同一文件的 SHA-1 同时写入 `files` 和 `files2`。新清单只可省去 `files2` 中这份重复值，且原值必须与 `files` 中保留的 SHA-1 一致。相应 SHA-256、条目集合、签名规则和其他字段必须保持不变。框架被重新签名导致摘要变化时，停止更新，先恢复与安装版一致的框架副本。
+
+#### 可选，在 Windows 单独签主程序
+
+已有签名产物时跳过。以下示例使用 `rcodesign 0.29.0` 的单文件模式。按自己的项目替换可执行文件名、完整 ID、路径和签名输入。准备同一开发描述文件授权的 P12，以及该应用实际使用且获授权的 XML 权限文件。保持原有的 `application-identifier`、团队和 `get-task-allow`。保管好本地签名文件，避免把口令写进命令行。对整个包使用 `sign resign-ipa` 会重签框架，可能改变基线。
+
+```powershell
+$base = '.\out\installed'
+$app = '.\out\update\Example.app'
+if (Test-Path -LiteralPath $app) { throw '请使用新的输出目录' }
+New-Item -ItemType Directory -Path "$app\_CodeSignature" -ErrorAction Stop | Out-Null
+foreach ($item in @('Info.plist','embedded.mobileprovision','_CodeSignature\CodeResources')) {
+    Copy-Item -LiteralPath "$base\$item" -Destination "$app\$item" -ErrorAction Stop
+}
+& $env:XCROSS_RCODESIGN -C /dev/null sign --timestamp-url none `
+    --p12-file 'E:\Signing\developer.p12' --p12-password-file 'E:\Signing\developer.pass' `
+    --binary-identifier 'org.example.app.debug' --entitlements-xml-file '.\out\debug.plist' `
+    --info-plist-file "$app\Info.plist" --code-resources-file "$app\_CodeSignature\CodeResources" `
+    '.\out\build\Example' "$app\Example"
+if ($LASTEXITCODE -ne 0) { throw '主程序签名失败' }
+```
+
+`-C /dev/null` 是该版工具的空配置选项。请从仓库根目录运行，并把本次权限文件放在 `out/debug.plist`。`--entitlements-xml-file`、`--info-plist-file` 和 `--code-resources-file` 要使用不带盘符的相对路径。该版本会将盘符后的冒号当成签名范围分隔符，可能在程序返回成功时漏掉权限。签名后务必运行预检。
+
+单文件模式直接读取原版清单。已有当前用户证书库中的匹配身份时，可把示例中两项 P12 参数换成 `--windows-store-name user --windows-store-sha1-fingerprint $thumbprint`。该证书必须关联可签名的私钥，并由开发描述文件授权。IPA 中的证书和描述文件只能用来核对授权。不会从其他工具的账号缓存读取签名材料。已在 Windows 用无证书样本验证元数据摘要与清单保留，开发证书签名和设备接受情况需要单独验证。
+
+#### 同一开发身份续签
+
+已获授权的新开发描述文件与安装版不同时，先准备使用新描述文件签好的应用副本。保留原版基线，单独保存新签名对应的 `CodeResources`。两份描述文件都应指定同一明确的 App ID、同一团队，且授权范围一致。新证书必须在新描述文件中获授权。检查新描述文件覆盖目标设备且仍有效。登录免费账号、续签证书和更新手机上的代码是不同的操作。
+
+显式传 `--renew-profile` 才会允许更换描述文件。清单中需有可验证的旧、新描述文件 SHA-1 和 SHA-256，其他资源、内嵌代码和签名规则必须保持一致。设备核对还要求钥匙串访问组与已安装版本相同。该参数不会登录 Apple、申请证书或延长描述文件的期限。
+
+#### 预检和真机验证
+
+```powershell
+$cfg = '.\examples\ios-code-update.local.json'
+& $xc debug offline --config $cfg --json
+if ($LASTEXITCODE -ne 0) { throw '符号或断点不匹配' }
+& $xc debug code-update --config $cfg --dry-run --json
+if ($LASTEXITCODE -ne 0) { throw '预检未通过' }
+```
+
+若本次同时更换描述文件，请在上面的 `code-update --dry-run` 和下面的 `code-update` 两处都加上 `--renew-profile`。确认清单只有预期文件、`resource_bytes=0`、`full_install_fallback=false`，并保留原版备份。下面的命令会更新手机上的开发版，成功后立即由调试器启动。
+
+```powershell
+& $xc debug code-update --config $cfg --json
+if ($LASTEXITCODE -ne 0) { throw '更新未确认，请核对设备状态' }
+& $xc debug smoke --config $cfg --break 'MyChangedFunction' --expect-function 'MyChangedFunction' --json
+```
+
+离线预检比对本地主程序与 dSYM 的 UUID，检查开发授权和 CMS 数据，核对 XML 和 DER 中的应用标识、团队与调试权限。所有 CodeDirectory 都要匹配应用与团队标识，并按 [Apple TN3126](https://developer.apple.com/documentation/technotes/tn3126-inside-code-signing-hashes) 比对包信息、资源清单和权限摘要。预检不验证 CMS 信任链或全部代码页，系统安装服务负责最终验签。
+
+离线预检也会按主程序的加载路径解析必需的内嵌库，并和原版资源清单比对。提示 `Missing required embedded library` 时先核对构建开关和原安装的 `Frameworks`。仅在 Windows 链接目录补齐依赖无法解决设备缺库。
+
+实机操作会再核对设备、签名身份、可调试权限和版本。按 [Sidelight 记录的增量安装格式](https://github.com/second-light/Sidelight/blob/main/docs/fast-update.md) 发送主程序、原样的 `Info.plist` 和安装清单。仅当资源清单字节发生上述允许的变化时才附带新的 `_CodeSignature/CodeResources`。显式续签时还会发送新 `embedded.mobileprovision`。该格式没有公开的 Apple 兼容性保证，请先在独立的小型开发应用上验证设备支持。失败时不自动卸载、传整包或同步资源。系统仍可能回收缓存。
+
+`install_acknowledged` 表示安装服务已完成请求。`installation_record_changed` 仅报告设备记录变化。要确认实际执行的代码，请用 `debug smoke` 验证新版本的模块 UUID 和断点。如果断点只在 `StartupModule()` 中执行一次，请先确保应用已退出，再让调试器冷启动它。直接附加到已启动的进程可能错过这个断点。随后在读取资源后的主循环或渲染函数再验证一次，检查应用数据和资源确实保留。
 
 ## 4. 可选的资源同步
 
