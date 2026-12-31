@@ -344,13 +344,79 @@ def parser():
     alloc.add_argument("--seconds", metavar="1..30", type=int, choices=range(1, 31), default=5)
 
     metal = commands.add_parser(
-        "metal", parents=[target], help="列出、取回 .gputrace，或显式请求 UE 冷启动抓帧"
+        "metal",
+        parents=[target],
+        help="原生 Metal GPU 抓帧 (gputools)、探测、离线 .gputrace 分析，以及传统沙盒列出/取回",
     )
-    metal.add_argument("action", choices=["list", "pull", "capture"])
+    metal.add_argument("action", choices=["list", "pull", "capture", "probe", "inspect"])
+    metal.add_argument("trace_path", nargs="?", type=Path, help="inspect 动作的本地 .gputrace 目录路径")
+    metal.add_argument("--trace", type=Path, help="可选，inspect 动作的本地 .gputrace 目录路径")
+    metal.add_argument("--pid", type=int, help="原生 Metal 抓帧/探测时直接指定运行中的 PID")
+    metal.add_argument(
+        "--method",
+        choices=["auto", "gputools", "ue"],
+        default="auto",
+        help="capture 方式：auto（默认；--bundle-id 或原生参数走 gputools，纯 --config/--project/--directory 保持 UE 兼容）、gputools 或 ue",
+    )
+    metal.add_argument(
+        "--launch",
+        action="store_true",
+        help="原生 capture：目标未运行（或配合 --kill-existing）时动态注入 GPUToolsCapture 捕获层并冷启动",
+    )
+    metal.add_argument(
+        "--kill-existing",
+        action="store_true",
+        help="原生 capture：与 --launch 配合，显式重启已在运行但未加载捕获层的目标应用",
+    )
+    metal.add_argument(
+        "--quit-after",
+        action="store_true",
+        help="原生 capture：若本次通过 --launch 冷启动了应用，抓帧并拉取完成后自动退出该进程",
+    )
+    metal.add_argument(
+        "--frames",
+        type=int,
+        default=1,
+        choices=range(1, 11),
+        metavar="1..10",
+        help="原生 capture：连续捕获的 Metal 帧数（默认 1）",
+    )
+    metal.add_argument(
+        "--boundary",
+        choices=["auto", "frame", "command-buffer", "scope"],
+        default="auto",
+        help="原生 capture：捕获边界类型（auto 优先 CAMetalLayer，其次 MTLCommandQueue / MTLCaptureScope）",
+    )
+    metal.add_argument(
+        "--stream-ref",
+        type=lambda s: int(s, 0),
+        help="原生 capture：显式指定 probe 发现的 Metal streamRef（支持十进制或 0x 十六进制）",
+    )
+    metal.add_argument(
+        "--ignore-unused-resources",
+        action="store_true",
+        help="原生 capture：忽略未在捕获帧中使用的 GPU 资源，显著缩小 .gputrace 体积并加快传输",
+    )
+    metal.add_argument(
+        "--no-backtrace",
+        action="store_true",
+        help="原生 capture：不记录每次 Metal API 调用的 ARM64 调用栈回溯（可进一步降低开销）",
+    )
+    metal.add_argument(
+        "--timeout",
+        type=float,
+        help="原生 capture：等待抓帧与拉取的超时秒数（默认 90）",
+    )
+    metal.add_argument(
+        "--inspect",
+        action="store_true",
+        help="capture 或 pull 完成后自动在输出目录的 report/ 生成离线 JSON/CSV/PNG/HTML 分析报告",
+    )
+    metal.add_argument("--json", dest="as_json", action="store_true", help="probe 或 inspect 以 JSON 格式输出")
     metal.add_argument("--name", help="pull 指定 list 中完整的文件名，不含目录")
     where = metal.add_mutually_exclusive_group()
-    where.add_argument("--project", help="UE 项目名，默认使用可执行文件名")
-    where.add_argument("--directory", help="目标 App 沙盒内的目录，例如 Documents/Captures")
+    where.add_argument("--project", help="UE 项目名（仅传统 UE 沙盒路径），默认使用可执行文件名")
+    where.add_argument("--directory", help="目标 App 沙盒内的目录（仅传统 UE 沙盒路径），例如 Documents/Captures")
 
     replay = commands.add_parser("export", help="离线重新生成旧版或当前版本的录制报告")
     replay.add_argument("capture", type=Path, help="已有的 capture.json")
@@ -367,7 +433,7 @@ def _validate_args(cli: argparse.ArgumentParser, args: argparse.Namespace) -> No
         except ValueError as exc:
             cli.error(str(exc))
 
-    if args.command in ("record", "vm", "leaks", "allocations", "metal"):
+    if args.command in ("record", "vm", "leaks", "allocations"):
         selectors = [
             bool(getattr(args, "config", None)),
             bool(getattr(args, "bundle_id", None)),
@@ -387,10 +453,63 @@ def _validate_args(cli: argparse.ArgumentParser, args: argparse.Namespace) -> No
             cli.error("--pid 必须是正整数")
 
     if args.command == "metal":
-        if getattr(args, "wireless", False) or getattr(args, "remote_address", None):
-            cli.error("metal 子命令依赖 USB 沙盒访问，不支持 --wireless 或 --remote-address")
-        if (args.action == "pull") != bool(args.name) or (args.action == "list" and args.out):
-            cli.error("仅 pull 需要 --name，list 无需 --out")
+        from . import metal as metal_mod
+
+        selectors = [
+            bool(getattr(args, "config", None)),
+            bool(getattr(args, "bundle_id", None)),
+            getattr(args, "pid", None) is not None,
+        ]
+        if sum(selectors) > 1:
+            cli.error("--config、--bundle-id 与 --pid 互斥，请只指定一个目标")
+        if getattr(args, "pid", None) is not None and args.pid <= 0:
+            cli.error("--pid 必须是正整数")
+
+        has_trace = bool(getattr(args, "trace_path", None) or getattr(args, "trace", None))
+        if args.action != "inspect" and has_trace:
+            cli.error("仅 metal inspect 接受本地 .gputrace 路径")
+
+        if args.action == "inspect":
+            if not has_trace:
+                cli.error("metal inspect 需要指定 .gputrace 目录路径")
+            if getattr(args, "trace_path", None) and getattr(args, "trace", None):
+                cli.error("请只通过位置参数或 --trace 指定一个 .gputrace 路径")
+            if sum(selectors) > 0 or getattr(args, "wireless", False) or getattr(args, "remote_address", None):
+                cli.error("metal inspect 为纯离线分析，不接受设备或应用目标参数")
+        elif args.action == "probe":
+            if getattr(args, "name", None) or getattr(args, "project", None) or getattr(args, "directory", None):
+                cli.error("metal probe 不接受 --name、--project 或 --directory")
+        else:
+            if sum(selectors) == 0:
+                hint = "--config、--bundle-id 或 --pid" if args.action == "capture" else "--config 或 --bundle-id"
+                cli.error(f"请指定一个目标：{hint}")
+            if args.action in ("list", "pull"):
+                if getattr(args, "pid", None) is not None:
+                    cli.error(f"metal {args.action} 依赖应用沙盒访问，不支持 --pid，请使用 --config 或 --bundle-id")
+                if getattr(args, "wireless", False) or getattr(args, "remote_address", None):
+                    cli.error("metal list/pull 依赖 USB 沙盒访问，不支持 --wireless 或 --remote-address")
+                if (args.action == "pull") != bool(args.name) or (args.action == "list" and args.out):
+                    cli.error("仅 pull 需要 --name，list 无需 --out")
+            elif args.action == "capture":
+                if getattr(args, "name", None):
+                    cli.error("仅 pull 需要 --name")
+                cap_method = metal_mod.resolve_capture_method(args)
+                if cap_method == "ue":
+                    if getattr(args, "pid", None) is not None:
+                        cli.error("传统 UE 抓帧 (--method ue) 不支持 --pid，请使用 --method gputools 或 --bundle-id")
+                    if getattr(args, "wireless", False) or getattr(args, "remote_address", None):
+                        cli.error("传统 UE 抓帧 (--method ue) 依赖 USB 沙盒访问，不支持 --wireless 或 --remote-address")
+                else:
+                    if getattr(args, "project", None) is not None or getattr(args, "directory", None) is not None:
+                        cli.error("--project / --directory 仅用于传统 UE 沙盒抓帧 (--method ue)")
+                    if getattr(args, "pid", None) is not None and (
+                        getattr(args, "launch", False) or getattr(args, "kill_existing", False)
+                    ):
+                        cli.error("--pid 模式仅附加已运行且已加载捕获层的进程，不能配合 --launch 或 --kill-existing")
+                    if getattr(args, "kill_existing", False) and not getattr(args, "launch", False):
+                        cli.error("使用 --kill-existing 重启目标应用时请同时指定 --launch")
+                    if getattr(args, "timeout", None) is not None and args.timeout <= 0:
+                        cli.error("--timeout 必须是正数")
 
     if args.command == "record":
         if args.cpu_pmi is not None and args.cpu_pmi < 10_000:
@@ -456,7 +575,7 @@ def main(argv):
     read_only_no_out = args.command in ("probe", "counters", "apps", "processes")
     if not read_only_no_out and args.command != "metal" and not args.out:
         args.out = Path.cwd() / "xcross-runs" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    elif args.command == "metal" and args.action != "list" and not args.out:
+    elif args.command == "metal" and args.action not in ("list", "probe") and not args.out:
         args.out = Path.cwd() / "xcross-runs" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     if getattr(args, "out", None) and args.out.exists():
         cli.error("输出已存在，请指定新目录")

@@ -1,15 +1,31 @@
-"""list 和 pull 仅读取已有捕获。capture 会显式冷启动支持 r.CaptureMetal 的开发版。"""
+"""Metal GPU 抓帧、拉取、设备探测与离线 `.gputrace` 分析。
+
+保留既有 USB 沙盒 `list` / `pull` 与 UE `r.CaptureMetal 1` 路径兼容，同时新增：
+- `probe`: 通过 iOS 17+ `com.apple.gputools.remote.agent` 只读探测设备抓帧能力与活跃进程
+- `capture` (原生 `gputools` 路径): 无需 `MetalCaptureEnabled=true`、跨引擎(UE/Unity/原生 Metal)、支持 USB/无线 RSD 与 RemoteXPC 直接流式拉取 `.gputrace`
+- `inspect`: 100% 离线解析 `.gputrace` 并导出 JSON/CSV/PNG 预览与交互式 HTML 报告
+"""
+
+from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
 import ntpath
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 import shutil
 import sys
 
 from ..session import lockdown_context
-from .target import device, instruments, resolve_bundle_usb, target_config, usb_device_meta
+from . import gputools_xpc, gputrace
+from .target import (
+    device,
+    instruments,
+    parse_remote_address,
+    resolve_bundle_usb,
+    target_config,
+    usb_device_meta,
+)
 
 
 def directories(project, directory=None):
@@ -164,7 +180,169 @@ async def captured_path(afc, existing, pc, bid, pid, roots):
             return path
 
 
+def resolve_capture_method(args) -> str:
+    """Resolve `metal capture` method (`gputools` vs legacy `ue`) while preserving historical CLI behavior."""
+    method = getattr(args, "method", "auto") or "auto"
+    if method in ("gputools", "ue"):
+        return method
+    native_flags = (
+        getattr(args, "pid", None) is not None,
+        bool(getattr(args, "launch", False)),
+        bool(getattr(args, "kill_existing", False)),
+        bool(getattr(args, "quit_after", False)),
+        int(getattr(args, "frames", 1) or 1) != 1,
+        (getattr(args, "boundary", "auto") or "auto") != "auto",
+        getattr(args, "stream_ref", None) is not None,
+        bool(getattr(args, "ignore_unused_resources", False)),
+        bool(getattr(args, "no_backtrace", False)),
+        bool(getattr(args, "inspect", False)),
+        bool(getattr(args, "wireless", False)),
+        bool(getattr(args, "remote_address", None)),
+        getattr(args, "timeout", None) is not None,
+    )
+    if any(native_flags):
+        return "gputools"
+    if getattr(args, "project", None) is not None or getattr(args, "directory", None) is not None:
+        return "ue"
+    if getattr(args, "config", None) is not None:
+        return "ue"
+    return "gputools"
+
+
+def _format_probe_text(info: dict) -> str:
+    dev = info.get("device") or {}
+    lines = [
+        f"设备: {dev.get('productType') or 'iOS Device'}  iOS {dev.get('ios') or '?'} "
+        f"({dev.get('osbuild') or '?'})  [{dev.get('transport') or ''}]",
+        f"服务: {info.get('service')}  端口={info.get('daemonPorts') or {}}",
+    ]
+    ver = (info.get("capabilities") or {}).get("gpuToolsVersionQuery")
+    if isinstance(ver, dict):
+        lines.append(f"GPUTools 版本: {ver}")
+    inf_env = info.get("inferiorEnvironment") or {}
+    if inf_env:
+        lines.append(f"动态注入环境键: {', '.join(sorted(inf_env.keys()))}")
+    active = info.get("activeCaptureServices") or []
+    if not active:
+        lines.append("当前活跃的 GTMTLCaptureService 进程: 无（可使用 `metal capture --bundle-id <id> --launch` 注入并抓帧）")
+    else:
+        lines.append(f"当前活跃的 GTMTLCaptureService 进程 ({len(active)}):")
+        for svc in active:
+            objs = svc.get("captureObjects") or {}
+            lines.append(
+                f"  - PID {svc.get('pid')}  {svc.get('bundleId') or svc.get('processName')} "
+                f"(port={svc.get('servicePort')})  devices={len(objs.get('devices') or [])} "
+                f"layers={len(objs.get('metalLayers') or [])} queues={len(objs.get('commandQueues') or [])} "
+                f"scopes={len(objs.get('captureScopes') or [])}"
+            )
+            for layer in objs.get("metalLayers") or []:
+                ref = layer.get("streamRef")
+                lines.append(f"      CAMetalLayer: {layer.get('label') or layer.get('name') or 'default'} streamRef={hex(ref) if isinstance(ref, int) else ref}")
+            for q in objs.get("commandQueues") or []:
+                ref = q.get("streamRef")
+                lines.append(f"      MTLCommandQueue: {q.get('label') or q.get('name') or 'default'} streamRef={hex(ref) if isinstance(ref, int) else ref}")
+    return "\n".join(lines)
+
+
+async def _run_probe(args) -> None:
+    remote_addr = parse_remote_address(getattr(args, "remote_address", None))
+    wireless = bool(getattr(args, "wireless", False) or remote_addr is not None)
+    bid = getattr(args, "bundle_id", None)
+    udid = getattr(args, "udid", None)
+    if getattr(args, "config", None) is not None:
+        cfg = target_config(args.config, stacks=False)
+        bid = cfg["installed_bundle_id"]
+        udid = udid or cfg.get("udid")
+    info = await gputools_xpc.probe_gputools(
+        udid,
+        wireless=wireless,
+        remote_address=remote_addr,
+        bundle_id=bid,
+        pid=getattr(args, "pid", None),
+    )
+    if getattr(args, "out", None):
+        args.out.mkdir(parents=True, exist_ok=False)
+        (args.out / "metal-probe.json").write_text(
+            json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print("已保存", args.out)
+    elif getattr(args, "as_json", False):
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+    else:
+        print(_format_probe_text(info))
+
+
+def _run_inspect(args) -> None:
+    trace_path = getattr(args, "trace_path", None) or getattr(args, "trace", None)
+    if not trace_path:
+        raise ValueError("inspect 需要指定 .gputrace 目录路径")
+    res = gputrace.export_gputrace_report(Path(trace_path), Path(args.out))
+    if getattr(args, "as_json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        frame = res["frame"]
+        dev = res["device"]
+        print(
+            f"已解析 .gputrace: {Path(trace_path).name}  "
+            f"GPU={dev.get('gpuName') or '?'}  iOS {dev.get('iosVersion') or '?'}"
+        )
+        print(
+            f"  CommandBuffers={frame['commandBufferCount']}  Passes={frame['passCount']}  "
+            f"Draws={frame['drawCallCount']}  Dispatches={frame['dispatchCount']}  "
+            f"Triangles={frame['triangleCount']}  Textures={frame['textureCount']}  "
+            f"Buffers={frame['bufferCount']}  Shaders(Used/Total)={frame['usedShaderCount']}/{frame['shaderFunctionCount']}"
+        )
+        print(f"  报告目录: {res['outDir']}")
+        print(f"  HTML 报告: {res['reportHtml']}")
+        if res["previews"]:
+            print(f"  帧预览图: {', '.join(p['file'] for p in res['previews'])}")
+
+
+async def _run_gputools_capture(args) -> None:
+    remote_addr = parse_remote_address(getattr(args, "remote_address", None))
+    wireless = bool(getattr(args, "wireless", False) or remote_addr is not None)
+    bid = getattr(args, "bundle_id", None)
+    udid = getattr(args, "udid", None)
+    if getattr(args, "config", None) is not None:
+        cfg = target_config(args.config, stacks=False)
+        bid = cfg["installed_bundle_id"]
+        udid = udid or cfg.get("udid")
+    dest = Path(args.out)
+    result = await gputools_xpc.capture_metal_frame(
+        dest,
+        udid=udid,
+        wireless=wireless,
+        remote_address=remote_addr,
+        bundle_id=bid,
+        pid=getattr(args, "pid", None),
+        launch=bool(getattr(args, "launch", False)),
+        kill_existing=bool(getattr(args, "kill_existing", False)),
+        quit_after=bool(getattr(args, "quit_after", False)),
+        frames=int(getattr(args, "frames", 1) or 1),
+        boundary=str(getattr(args, "boundary", "auto") or "auto"),
+        stream_ref=getattr(args, "stream_ref", None),
+        ignore_unused_resources=bool(getattr(args, "ignore_unused_resources", False)),
+        include_backtrace=not bool(getattr(args, "no_backtrace", False)),
+        timeout=float(getattr(args, "timeout", None) or 90.0),
+    )
+    if getattr(args, "inspect", False):
+        trace_path = Path(result["download"]["path"])
+        result["inspect"] = gputrace.export_gputrace_report(trace_path, dest / "report")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
 async def main(args):
+    if args.action == "probe":
+        await _run_probe(args)
+        return
+    if args.action == "inspect":
+        _run_inspect(args)
+        return
+    if args.action == "capture" and resolve_capture_method(args) == "gputools":
+        await _run_gputools_capture(args)
+        return
+
+    # Historical USB HouseArrest path for `list`, `pull`, and legacy UE `capture` (`r.CaptureMetal 1`)
     if args.config is not None:
         cfg = target_config(args.config, stacks=False)
         if getattr(args, "udid", None):
@@ -194,6 +372,10 @@ async def main(args):
                 if len(candidates) != 1:
                     raise ValueError("需要唯一、完整的已列出 .gputrace 文件名")
                 meta["download"] = await pull(afc, candidates[0], dest)
+                if getattr(args, "inspect", False):
+                    meta["inspect"] = gputrace.export_gputrace_report(
+                        Path(meta["download"]["path"]), Path(dest) / "report"
+                    )
             elif args.action == "capture":
                 bid = cfg["installed_bundle_id"]
                 async with instruments(u) as (_, pc):
@@ -206,4 +388,8 @@ async def main(args):
                             "未等到稳定的新文件。请检查运行时 GPU 捕获支持及 r.CaptureMetal 日志。"
                         ) from exc
                 meta["download"] = await pull(afc, source, dest)
+                if getattr(args, "inspect", False):
+                    meta["inspect"] = gputrace.export_gputrace_report(
+                        Path(meta["download"]["path"]), Path(dest) / "report"
+                    )
             print(json.dumps(meta, ensure_ascii=False, indent=2))

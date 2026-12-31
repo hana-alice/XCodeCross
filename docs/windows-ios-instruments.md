@@ -1,6 +1,6 @@
 # 在 Windows 上录制 iPhone 性能
 
-`xcross instruments` 可直接在 Windows 上连接已配对的 iOS 17+ iPhone/iPad（USB 或已配对的无线 RemotePairing RSD 隧道），支持**零配置整机/单进程指标录制**、硬件能力探测、本地 Mach-O 符号化调用栈和 Metal 跟踪取回。采集器输出 HTML、CSV、Perfetto、Speedscope 和 WPA 可读文件。它不生成 Apple 原生的 `.trace`，也不包含 Xcode 的 GPU 回放器。
+`xcross instruments` 可直接在 Windows 上连接已配对的 iOS 17+ iPhone/iPad（USB 或已配对的无线 RemotePairing RSD 隧道），支持**零配置整机/单进程指标录制**、硬件能力探测、本地 Mach-O 符号化调用栈、**跨引擎原生 Metal GPU 抓帧（RemoteXPC 直传 `.gputrace`）** 与 **Windows 离线 `.gputrace` 帧分析**。采集器输出 HTML、CSV、Perfetto、Speedscope、WPA 与 PNG 帧预览文件。它不生成 Apple 原生的 `.trace`，也不包含 Xcode 的 GPU 实时回放器。
 
 ## 快速开始（Windows 零配置）
 
@@ -95,7 +95,51 @@ Copy-Item .\examples\ios-instruments.json $cfg
 
 `allocations` 由设备提供跟踪环境，必须显式冷启动。若已有运行实例就退出。仅汇总本次观测到的分配、释放和仍存活的类别及大小。存活分配可能仍在正常使用。单次最多 100 万个事件，达到上限会标明截断。工具不会代为结束进程。
 
-## Metal 逐帧日志与抓帧
+## Metal GPU 抓帧、逐帧日志与离线 `.gputrace` 分析
+
+### 1. 原生 Metal GPU 抓帧（iOS 17–26+ `gputools`，无需 `MetalCaptureEnabled`、跨引擎）
+
+`xcross instruments metal` 通过 iOS 17+ 设备原生 RemoteXPC 守护进程 `com.apple.gputools.remote.agent`（`GTDeviceCapabilities` / `GTMTLCaptureService` / `GTURLAccessProvider` / `GTFileWriterService`）直接从 Windows 抓取并流式拉取 `.gputrace`：
+
+- **设备无关与跨引擎**：运行期动态查询当前连接设备的 `GTDeviceCapabilities`（`gpuToolsVersionQuery`、`daemonDeviceCapabilities`、`inferiorEnvironment:`），不硬编码机型、GPU 或系统路径；适用于任意带调试签名（`get-task-allow=true`）的 iOS 应用（UE、Unity、原生 Metal、SwiftUI 等），**即使 `Info.plist` 中 `MetalCaptureEnabled=false` 也可抓帧**。
+- **支持 USB 与无线 RSD**：原生 `metal probe` 与 `metal capture` 均支持 USB 及 `--wireless` / `--remote-address`（无需 HouseArrest 沙盒拷贝）。
+- **默认安全策略**：未显式传入 `--launch` 时不自动启动；目标已在运行但未加载 `GPUToolsCapture` 捕获层时默认不强制重启（需显式 `--launch --kill-existing`）；已加载捕获层的运行中进程可直接附加抓帧（无需重启）。
+
+```powershell
+$xc = '.\bin\xcross.cmd'
+
+# 1. 只读探测设备 gputools 能力、动态注入环境变量与当前可捕获 Metal 进程/streamRef（支持 --wireless / --json）
+& $xc instruments metal probe
+
+# 2. 附加到已加载捕获层的运行中应用（按 Bundle ID 或 PID 直接抓 1 帧并自动生成离线分析报告）
+& $xc instruments metal capture --bundle-id <BUNDLE_ID> --inspect
+& $xc instruments metal capture --pid <PID> --frames 1 --ignore-unused-resources --inspect
+
+# 3. 冷启动并动态注入 GPUToolsCapture + METAL_LOAD_INTERPOSER=1 抓帧、流式拉取 .gputrace 并生成报告
+& $xc instruments metal capture --bundle-id <BUNDLE_ID> --launch --ignore-unused-resources --inspect
+# 若目标已在运行但未加载捕获层，且确认需要重启：
+& $xc instruments metal capture --bundle-id <BUNDLE_ID> --launch --kill-existing --inspect
+# 自动化/CI 抓帧后自动退出本次冷启动的应用：
+& $xc instruments metal capture --bundle-id <BUNDLE_ID> --launch --quit-after --ignore-unused-resources --inspect
+
+# 4. 控制捕获边界与无线抓帧
+#    --boundary: auto（默认，优先 CAMetalLayer 整帧 present-to-present）、frame、command-buffer、scope
+#    --stream-ref: 显式指定 probe 看到的 Metal streamRef（十进制或 0x 十六进制）
+& $xc instruments metal capture --bundle-id <BUNDLE_ID> --launch --boundary frame --frames 2 --wireless
+
+# 5. 100% 离线分析任意本地 .gputrace（不连接设备，不修改原 .gputrace 包，原包仍可用 Xcode 打开）
+& $xc instruments metal inspect .\xcross-runs\<目录>\<帧名>.gputrace --out .\xcross-runs\gpu-report
+```
+
+离线分析输出目录（`metal inspect` 或 `capture/pull --inspect` 生成的 `report/`）包含：
+- `gputrace-report.html`：自包含离线交互式 GPU 帧分析页面（KPI 概览、内嵌渲染帧预览图、可搜索过滤的 Pass/DebugGroup/Draw Call 表、Texture/Buffer 资源清单与着色器阶段统计）。
+- `gputrace-summary.json`：结构化设备/GPU 信息（`DYGTDeviceInfo` / `DYGTMTLDeviceProfile`）、CommandBuffer/Pass/Draw/Dispatch/资源/着色器汇总。
+- `passes.csv` / `draws.csv` / `resources.csv` / `shaders.csv`：解析自 `index` (`xdic`) + `store0`、`MTSP` 命令与资源流及 `MTLB` Metal 着色器库（包含顶点/片元/计算/Tile 着色器名、Debug Group 路径、渲染目标尺寸与像素格式、三角形估算及 ARM64 调用栈深度）。
+- `preview-*.png`：纯 Python 离线解码 `CAMetalLayer-*`（`erutpac` BGRA8/RGBA8）渲染输出帧预览图（自动识别不透明 Swapchain 的 alpha=0 并导出标准 RGB PNG）。
+
+### 2. Metal Performance HUD 与传统 USB 沙盒 `list` / `pull` / UE `r.CaptureMetal`
+
+保留全部历史命令、参数与校验行为兼容（纯 `metal capture --config <cfg>` 或传入 `--project`/`--directory`/`--method ue` 时继续走传统 UE `r.CaptureMetal 1` + USB HouseArrest 沙盒路径）：
 
 ```powershell
 # 已有进程只监听现有 HUD 日志。应用已退出时，--launch 带入本次启动的 HUD 环境变量
@@ -104,15 +148,16 @@ Copy-Item .\examples\ios-instruments.json $cfg
 & $xc instruments metal pull --config $cfg --project ExampleGame --name 'frame.gputrace'
 # 自定义输出目录，使用目标应用沙盒内的相对路径
 & $xc instruments metal list --config $cfg --directory Documents/Captures
-# 实验性 UE 启动抓帧，要求应用已退出、包体支持捕获和 r.CaptureMetal
+# 传统 UE 启动抓帧（要求应用已退出、MetalCaptureEnabled=true 且支持 r.CaptureMetal）
 & $xc instruments metal capture --config $cfg --project ExampleGame
+& $xc instruments metal capture --bundle-id <BUNDLE_ID> --method ue --project ExampleGame
 ```
 
 [Metal Performance HUD](https://developer.apple.com/documentation/xcode/monitoring-your-metal-apps-graphics-performance/) 需要 `MTL_HUD_ENABLED=1` 和 `MTL_HUD_LOG_ENABLED=1`。只读取目标 PID 的标准 HUD 数值记录。没有数据时报告显示缺失，绝不拿整机 FPS 补齐。`hud-frames.csv` 按原始帧号列出呈现间隔和 GPU 时间，单位为毫秒。批次接收时间有延迟，HUD 统计独立于曲线时间选区。超预算帧数和 [Apple 的 Hitches](https://developer.apple.com/documentation/xcode/understanding-hitches-in-your-app) 口径不同。
 
-`metal list/pull` 通过开发应用获准的沙盒访问读取现有 `.gputrace` 文件或目录包。默认用可执行文件名查找常见 UE Saved/Profiling/MetalCapture 目录。可用 `--project` 指定独立项目名，或用 `--directory` 指向 Documents、Library、tmp 下的自定义目录。拒绝链接、同名冲突和目录穿越。传输后复查清单与文件哈希，未通过校验时不会发布最终文件。
+`metal list/pull` 通过开发应用获准的沙盒访问读取现有 `.gputrace` 文件或目录包（拉取后也可加 `--inspect` 生成离线报告）。默认用可执行文件名查找常见 UE Saved/Profiling/MetalCapture 目录。可用 `--project` 指定独立项目名，或用 `--directory` 指向 Documents、Library、tmp 下的自定义目录。拒绝链接、同名冲突和目录穿越。传输后复查清单与文件哈希，未通过校验时不会发布最终文件。
 
-`metal capture` 要求设备元数据确认 `MetalCaptureEnabled=true`。此开关本身不能证明 [运行时允许写入 GPU Trace](https://developer.apple.com/documentation/xcode/capturing-a-metal-workload-programmatically)。仅对已退出的 UE 开发版传入 `-ExecCmds="r.CaptureMetal 1"`，等待唯一且稳定的新文件。要抓指定场景，请在应用内触发捕获后用 `list/pull`。Windows 端只负责发起请求和取回文件。[回放与逐 draw 检查](https://developer.apple.com/documentation/xcode/replaying-a-gpu-trace-file)仍需兼容的 Xcode 和 GPU。
+传统 UE `metal capture`（`--method ue` 或无原生参数时的 `--config`）继续校验设备元数据 `MetalCaptureEnabled=true` 并仅对已退出的 UE 开发版传入 `-ExecCmds="r.CaptureMetal 1"`。[完整的 Shader 逐像素调试与设备端 GPU 回放](https://developer.apple.com/documentation/xcode/replaying-a-gpu-trace-file)仍需在 macOS 上用兼容的 Xcode 打开保留的原始 `.gputrace` 包。
 
 ## 复用 Windows Performance Analyzer
 
@@ -184,6 +229,6 @@ wpaexporter.exe -nodefault -addsearchdir $plugins -listplugins
 
 ## 验证边界
 
-- **真机实测记录（iPhone 16 Plus / `iPhone17,4` / A18 `t8140` / G17A / iOS 26.0.1 `23A355`）**：上述单机实测仅代表该设备的验证证据，并非工具前提。已实测覆盖 `probe`、`counters`、`--template` 预设、`--power-profiler`、`--thermal`、`--hitches`、`--metal-trace`、`--raw-ktrace`、`--gpu-counters`（自动 APS Profile 13/14 握手、5 核 APS USC 比特流零错误解码、硬件位域解包与 13 类派生 GPU 指标求值）、`--cpu-counters`（实机 `PERF_KPC_Data` 硬件 PMU 采样、IPC 与原生 Recount 模式求值）、`--syscalls`/`--vm-faults`/`--hangs`/`--http-trace`、`CORE_ACTIVE_CYCLE` 硬件 PMI（`tk=2`）、定时运行栈、设备图形指标、调度与就绪配对、网络计数、能耗评分、VM 快照、泄漏计数与 Metal 清单。
-- **多机型离线夹具验证**：覆盖跨代 GPU（G15A/B/C、G16、G17A、G17G、G17SCD、G18 `tok=10`+`tok=18`、G19 `tok=10`+`tok=18`、传统非 APS RDE GPU、未来未收录芯片 G25 诚实降级）、跨代 CPU SoC（6-PMC `t8101`、8-PMC `t8140`、未来未知 SoC `t8160` 动态别名回退与 Recount E/P 集群常量求值）、ProMotion 10–120 Hz 动态刷新率卡顿分级、App Hangs 250/500/2000 ms 分级、BSD/Mach 系统调用与 VM 缺页跟踪、CFNetwork HTTP 隐私过滤（确保不留存 URL/Header）、13 套 `--template` 展开、以及可选 DTX 通道缺失时的优雅降级。
-- **已知边界**：G18/G19 的 APS USC 位域解包基于 Xcode 27.2 `GPUPlugin` 二进制静态/模拟验证与离线夹具验证，尚未在物理 G18/G19 真机实测；USB 连接下 `Power Profiler` 仅能作为连通性/能力诊断；不生成 Apple 原生 `.trace` 打包或回放 `.gputrace`。不同 iOS 版本或芯片缺失个别可选通道时会记录告警并继续采集其余可用通道。
+- **真机实测记录（2026-12-31，iPhone 16 Plus / `iPhone17,4` / A18 `t8140` / G17A / iOS 26.0.1 `23A355`）**：上述单机实测仅代表该设备的有日期验证证据，并非工具前提。已实测覆盖 `probe`、`counters`、`--template` 预设、`--power-profiler`、`--thermal`、`--hitches`、`--metal-trace`、`--raw-ktrace`、`--gpu-counters`（自动 APS Profile 13/14 握手、5 核 APS USC 比特流零错误解码、硬件位域解包与 13 类派生 GPU 指标求值）、`--cpu-counters`（实机 `PERF_KPC_Data` 硬件 PMU 采样、IPC 与原生 Recount 模式求值）、`--syscalls`/`--vm-faults`/`--hangs`/`--http-trace`、`CORE_ACTIVE_CYCLE` 硬件 PMI（`tk=2`）、定时运行栈、设备图形指标、调度与就绪配对、网络计数、能耗评分、VM 快照、泄漏计数、Metal 沙盒清单，以及原生 `metal probe` / `metal capture --launch --ignore-unused-resources --inspect`（对 `MetalCaptureEnabled=false` 调试版应用动态注入 `inferiorEnvironment:` + `METAL_LOAD_INTERPOSER=1`、RemoteXPC 双向 `GTFileWriterService` 流式拉取完整 `.gputrace` 包与离线 `metal inspect` 解析 `xdic`/`store0`/`MTSP`/`MTLB`/`CAMetalLayer` PNG 预览和 HTML/CSV 报告）。
+- **多机型离线夹具验证**：覆盖跨代 GPU（G15A/B/C、G16、G17A、G17G、G17SCD、G18 `tok=10`+`tok=18`、G19 `tok=10`+`tok=18`、传统非 APS RDE GPU、未来未收录芯片 G25 诚实降级）、跨代 CPU SoC（6-PMC `t8101`、8-PMC `t8140`、未来未知 SoC `t8160` 动态别名回退与 Recount E/P 集群常量求值）、ProMotion 10–120 Hz 动态刷新率卡顿分级、App Hangs 250/500/2000 ms 分级、BSD/Mach 系统调用与 VM 缺页跟踪、CFNetwork HTTP 隐私过滤（确保不留存 URL/Header）、13 套 `--template` 展开、原生 Metal `gputools` NSKeyedArchiver 编解码/双向流式校验/路径穿越拦截与合成 `.gputrace` 全链路离线解析（含 HTML XSS 转义与不透明 Swapchain PNG 导出），以及可选 DTX 通道缺失时的优雅降级。
+- **已知边界**：G18/G19 的 APS USC 位域解包基于 Xcode 27.2 `GPUPlugin` 二进制静态/模拟验证与离线夹具验证，尚未在物理 G18/G19 真机实测；USB 连接下 `Power Profiler` 仅能作为连通性/能力诊断；不生成 Apple 原生 `.trace` 打包，也不包含设备端 `.gputrace` GPU 回放器（`metal inspect` 提供 Windows 本地静态帧分析，原始 `.gputrace` 完整保留供 macOS Xcode 回放）。不同 iOS 版本或芯片缺失个别可选通道时会记录告警并继续采集其余可用通道。
