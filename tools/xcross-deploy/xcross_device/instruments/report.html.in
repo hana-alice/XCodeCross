@@ -10,7 +10,9 @@
 #more,#parent{margin:6px 0}#hudDetail{font:12px/1.7 var(--mono)}#hudSummary{overflow-wrap:anywhere}
 .metric strong{font-size:clamp(14px,2.4vw,18px);overflow-wrap:anywhere}
 @media(max-width:510px){.metric strong{font-size:14px}#threads{max-width:245px}#controls{gap:5px}}
-#sched{margin:10px 0 14px}summary{cursor:pointer;font-size:13px;font-weight:600}
+#sched,.panel{margin:10px 0 14px}summary{cursor:pointer;font-size:13px;font-weight:600}
+.banner{padding:6px 10px;border-inline-start:3px solid var(--t3);background:color-mix(in srgb,var(--t3) 10%,transparent);font-size:12px;margin:6px 0}
+.kv{display:flex;flex-wrap:wrap;gap:6px 16px;font:12px/1.6 var(--mono);margin:4px 0 8px}
 .table-wrap{max-height:255px;overflow:auto;border-bottom:1px solid var(--edge)}
 table{width:100%;border-collapse:collapse;font:12px/1.6 var(--mono);white-space:nowrap}
 th,td{padding:4px 8px;border-bottom:1px solid var(--edge);text-align:right}
@@ -36,6 +38,50 @@ td:first-child,th:first-child{text-align:left;max-width:290px;overflow:hidden;te
 <p class="note" id="schedScope"></p><div class="table-wrap"><table>
 <thead><tr><th>线程 / ID</th><th>运行 ms</th><th>区间数</th><th>就绪次数</th><th>就绪 P95</th></tr></thead>
 <tbody id="schedRows"></tbody></table></div></details>
+<details id="powerPanel" class="panel" hidden><summary id="powerTitle"></summary>
+<div id="powerBanner" class="banner" hidden></div>
+<div id="powerMeta" class="kv"></div>
+<div id="thermalWrap" class="table-wrap" hidden><table>
+<thead><tr><th>时间 ms</th><th>原状态</th><th>新状态</th><th>来源</th></tr></thead>
+<tbody id="thermalRows"></tbody></table></div></details>
+<details id="hitchPanel" class="panel" hidden><summary id="hitchTitle"></summary>
+<div id="hitchMeta" class="kv"></div>
+<div id="hitchWrap" class="table-wrap" hidden><table>
+<thead><tr><th>时间 ms</th><th>卡顿 ms</th><th>掉帧数</th><th>严重度</th><th>类型</th></tr></thead>
+<tbody id="hitchRows"></tbody></table></div></details>
+<details id="metalPanel" class="panel" hidden><summary id="metalTitle"></summary>
+<div id="metalMeta" class="kv"></div>
+<div id="metalWrap" class="table-wrap" hidden><table>
+<thead><tr><th>阶段</th><th>次数</th><th>总计 ms</th><th>P50 ms</th><th>P95 ms</th><th>最大 ms</th></tr></thead>
+<tbody id="metalRows"></tbody></table></div></details>
+<details id="gpuPanel" class="panel" hidden><summary id="gpuTitle"></summary>
+<div id="gpuMeta" class="kv"></div>
+<p class="note" id="gpuNote"></p>
+<div id="gpuDerivedWrap" class="table-wrap" hidden><table>
+<thead><tr><th>Instruments 功能分类</th><th>派生 GPU 指标</th><th>数值</th><th>单位</th><th>来源</th></tr></thead>
+<tbody id="gpuDerivedRows"></tbody></table></div>
+<div id="gpuApsWrap" class="table-wrap" hidden><table>
+<thead><tr><th>APS 计数器分组</th><th>数据包数</th></tr></thead>
+<tbody id="gpuApsRows"></tbody></table></div></details>
+<details id="cpuPmcPanel" class="panel" hidden><summary id="cpuPmcTitle"></summary>
+<div id="cpuPmcMeta" class="kv"></div>
+<div id="cpuRecountWrap" class="table-wrap" hidden><table>
+<thead><tr><th>Recount 分析指标</th><th>数值</th><th>聚合</th><th>E/P 集群对照</th></tr></thead>
+<tbody id="cpuRecountRows"></tbody></table></div>
+<div id="cpuPmcWrap" class="table-wrap" hidden><table>
+<thead><tr><th>硬件 PMU 事件</th><th>总计数</th></tr></thead>
+<tbody id="cpuPmcRows"></tbody></table></div></details>
+<details id="sysTracePanel" class="panel" hidden><summary id="sysTraceTitle"></summary>
+<div id="sysTraceMeta" class="kv"></div>
+<div id="hangWrap" class="table-wrap" hidden><table>
+<thead><tr><th>时间 ms</th><th>卡顿 ms</th><th>分级</th><th>TID</th></tr></thead>
+<tbody id="hangRows"></tbody></table></div>
+<div id="syscallWrap" class="table-wrap" hidden><table>
+<thead><tr><th>类型 / 系统调用号</th><th>次数</th><th>总计 ms</th><th>最大 ms</th></tr></thead>
+<tbody id="syscallRows"></tbody></table></div>
+<div id="vmFaultWrap" class="table-wrap" hidden><table>
+<thead><tr><th>VM 缺页类型</th><th>次数</th><th>总计 ms</th><th>最大 ms</th></tr></thead>
+<tbody id="vmFaultRows"></tbody></table></div></details>
 <section id="hud" hidden><div class="h2"><b>Metal HUD · 整次录制</b><select id="target" aria-label="帧预算">
 <option value="60">60 fps</option><option value="30">30 fps</option><option value="90">90 fps</option><option value="120">120 fps</option></select></div>
 <p class="note" id="hudSummary"></p><details><summary>呈现间隔最长的五帧</summary><pre id="hudDetail"></pre></details>
@@ -53,8 +99,11 @@ const make=(tag,cls,s)=>{let e=document.createElement(tag);e.className=cls;if(s!
 const fmt=(v,n=1)=>Number.isFinite(v)?v.toFixed(n):'—';
 const sec=v=>fmt(v/1000,2)+' s';
 let lo=0,hi=total,drag=null;
+const isSystem=d.scope==='system'||d.pid===0;
 txt('hardware',d.app+'  /  iOS '+d.ios+'  /  '+d.duration+' s');
-txt('meta','PID '+d.pid+'  ·  '+d.recorded.slice(0,19).replace('T',' '));
+const scopeText=isSystem?'整机模式':'PID '+d.pid;
+const transportText=d.transport?(d.transport==='wireless-rsd'?'  ·  无线 RSD':'  ·  USB RSD'):'';
+txt('meta',scopeText+transportText+'  ·  '+d.recorded.slice(0,19).replace('T',' '));
 txt('warnings',d.warnings.join(' '));
 const series=[
  ['cpu','cpu','进程 CPU','%',1,'compute'],
@@ -87,7 +136,12 @@ const series=[
  ['energy','energyCPU','CPU 评分','',2,'energy'],
  ['energy','energyGPU','GPU 评分','',4,'energy'],
  ['energy','energyDisplay','显示评分','',3,'energy'],
- ['energy','energyNetwork','网络评分','',1,'energy']
+ ['energy','energyNetwork','网络评分','',1,'energy'],
+ ['powerMetrics','systemPowerPctPerHr','整机功耗',' %/hr',1,'power'],
+ ['powerMetrics','thermalState','热状态等级','',3,'power'],
+ ['powerMetrics','brightnessPct','屏幕亮度','%',2,'power'],
+ ['powerMetrics','displayAPL','显示 APL','',4,'power'],
+ ['powerMetrics','frameRate','Power 帧率',' fps',2,'power']
 ];
 const descriptions={
  overview:'每个逻辑核按 100% 计。GPU 和 CA 帧率为整机指标。',
@@ -95,9 +149,10 @@ const descriptions={
  graphics:'整机图形计数器，约每秒一次。逐帧数据仅来自目标应用的 Metal HUD。',
  memory:'各类内存的范围有重叠，请勿相加。虚拟地址空间含未实际占用的预留区域。',
  io:'按目标进程的相邻计数和设备时间求速率。磁盘读写和网络流量均不含路径或内容。',
- energy:'设备返回的相对开销评分。各项不宜相加，不能换算成瓦数。'
+ energy:'设备返回的相对开销评分。各项不宜相加，不能换算成瓦数。',
+ power:'来自 PerfPowerMetricMonitor signpost（约 1 Hz）。USB 充电连接下功耗读数仅作诊断，不可作为脱离 USB 的正式功耗 A/B。'
 };
-const maxGap=scope=>scope==='cpu'?850:scope==='energy'?2400:1650;
+const maxGap=scope=>scope==='cpu'?850:scope==='energy'?2400:scope==='powerMetrics'?2600:1650;
 const precision=v=>v>0&&v<1?3:1;
 const plots=[];
 const tickCount=4;
@@ -105,7 +160,7 @@ for(let i=0;i<=tickCount;i++)$('axis').appendChild(make('span','',fmt(i*d.durati
 function build(){
   for(const [i,[scope,key,name,unit,tone,page]] of series.entries()){
     let pts=(d[scope]||[]).filter(r=>Number.isFinite(r.ms)&&Number.isFinite(r[key])).map(r=>[r.ms,r[key]]);
-    if(!pts.length&&i>3)continue;
+    if(!pts.length&&(isSystem||i>3))continue;
     let values=pts.map(r=>r[1]), peak=Math.max(0,...values);
     let cap=unit==='%'?Math.max(100,Math.ceil(peak/25)*25):key==='fps'?Math.max(30,Math.ceil(peak/30)*30):peak>0?peak*1.07:1;
     let track=make('div','track'),head=make('div','metric'),value=make('strong',''),summary=make('small',''),plot=make('div','plot');
@@ -156,16 +211,262 @@ function reset(){lo=0;hi=total;drag=null;draw(null);refreshStacks()}
 $('reset').onclick=reset;
 function showGroup(){
   const group=$('group').value;
-  plots.forEach(({track,page},i)=>track.hidden=group==='overview'?i>=4:group!==page);
-  txt('legend',descriptions[group]);draw(null);
+  if(group==='overview'){
+    if(isSystem){
+      const preferred=['graphics:gpu','graphics:fps','powerMetrics:systemPowerPctPerHr','powerMetrics:thermalState','graphics:tiler','graphics:renderer'];
+      const chosen=new Set();
+      for(const id of preferred){
+        const idx=plots.findIndex(p=>p.scope+':'+p.key===id);
+        if(idx>=0&&chosen.size<4)chosen.add(idx);
+      }
+      plots.forEach((_,i)=>{if(chosen.size<4)chosen.add(i)});
+      plots.forEach(({track},i)=>track.hidden=!chosen.has(i));
+    }else{
+      plots.forEach(({track},i)=>track.hidden=i>=4);
+    }
+  }else{
+    plots.forEach(({track,page})=>track.hidden=group!==page);
+  }
+  txt('legend',group==='overview'&&isSystem?'整机设备级指标（GPU、CA 帧率、Power Profiler 与热状态）。':descriptions[group]);
+  draw(null);
 }
 $('group').onchange=showGroup;
 function fillGroups(){
-  for(const [key,name] of Object.entries({overview:'概览',compute:'CPU 与调度',memory:'内存与缺页',graphics:'设备图形',io:'磁盘与网络',energy:'能耗评分'})){
+  for(const [key,name] of Object.entries({overview:'概览',compute:'CPU 与调度',memory:'内存与缺页',graphics:'设备图形',io:'磁盘与网络',energy:'能耗评分',power:'Power Profiler'})){
     if(key!=='overview'&&!plots.some(p=>p.page===key))continue;
     let e=make('option','',name);e.value=key;$('group').appendChild(e)
   }
   showGroup();
+}
+function addKv(id,pairs){
+  const el=$(id);el.replaceChildren();
+  for(const [k,v] of pairs){
+    if(v==null||v==='')continue;
+    el.appendChild(make('span','',k+': '+v));
+  }
+}
+function telemetryPanels(){
+  if(d.powerMetrics?.length||d.thermal?.length){
+    $('powerPanel').hidden=false;
+    const ps=d.powerSummary||{};
+    txt('powerTitle','Power Profiler 与热状态 · '+(d.powerMetrics?.length||0)+' 条功耗样本 · '+(d.thermal?.length||0)+' 次热状态变化');
+    if(ps.usbDiagnosticOnly){
+      $('powerBanner').hidden=false;
+      txt('powerBanner','USB/充电连接诊断模式（Charging_State=1）：当前 Power Profiler 读数仅用于连通性与能力验证，正式功耗 A/B 需在物理脱离 USB 的无线调试下采集。');
+    }
+    addKv('powerMeta',[
+      ['均值功耗',ps.avgSystemPowerPctPerHr!=null?fmt(ps.avgSystemPowerPctPerHr,2)+' %/hr':null],
+      ['峰值功耗',ps.maxSystemPowerPctPerHr!=null?fmt(ps.maxSystemPowerPctPerHr,2)+' %/hr':null],
+      ['热状态',ps.lastThermalLabel],
+      ['充电观测',ps.chargingObserved?'是':'否'],
+      ['StateReporting',ps.stateEvents!=null?String(ps.stateEvents):null]
+    ]);
+    if(d.thermal?.length){
+      $('thermalWrap').hidden=false;$('thermalRows').replaceChildren();
+      for(const r of d.thermal.slice(0,200)){
+        const tr=make('tr','');
+        for(const v of [fmt(r.ms,1),r.prevLabel??'—',r.label??String(r.level),r.source||'']){
+          tr.appendChild(make('td','',v));
+        }
+        $('thermalRows').appendChild(tr);
+      }
+    }
+  }
+  if(d.hitches){
+    $('hitchPanel').hidden=false;
+    const h=d.hitches, sev=h.severityCounts||{};
+    txt('hitchTitle','Core Animation 与 Animation Hitches · '+h.hitchCount+' 次卡顿 · VSync '+h.vsyncCount+' 次'+(h.refreshRateHz?' · '+fmt(h.refreshRateHz,1)+' Hz':''));
+    addKv('hitchMeta',[
+      ['刷新周期',h.refreshIntervalMs!=null?fmt(h.refreshIntervalMs,2)+' ms':null],
+      ['ProMotion 刷新范围',h.variableRefresh&&h.minRefreshHz!=null?fmt(h.minRefreshHz,1)+'–'+fmt(h.maxRefreshHz,1)+' Hz':null],
+      ['Server Render',String(h.serverRenderCount||0)+' 段'],
+      ['Render P50/P95/Max',h.serverRenderP50Ms!=null?fmt(h.serverRenderP50Ms,2)+' / '+fmt(h.serverRenderP95Ms,2)+' / '+fmt(h.serverRenderMaxMs,2)+' ms':null],
+      ['卡顿率',fmt(h.hitchTimeRatioMsPerSec||0,2)+' ms/s'],
+      ['分级 L/M/H',(sev.Low||0)+' / '+(sev.Moderate||0)+' / '+(sev.High||0)]
+    ]);
+    if(h.events?.length){
+      $('hitchWrap').hidden=false;$('hitchRows').replaceChildren();
+      for(const ev of h.events.slice(0,200)){
+        const tr=make('tr','');
+        for(const v of [fmt(ev.ms,1),fmt(ev.durMs,2),fmt(ev.frameDropCount,2),ev.severity,ev.kind]){
+          tr.appendChild(make('td','',v));
+        }
+        $('hitchRows').appendChild(tr);
+      }
+    }
+  }
+  if(d.metalTrace){
+    $('metalPanel').hidden=false;
+    const m=d.metalTrace;
+    txt('metalTitle','Metal System Trace / AGX GPU · '+(m.totalEvents||0).toLocaleString()+' 条事件 · '+(m.spanCount||0).toLocaleString()+' 段区间');
+    addKv('metalMeta',[
+      ['CA Present',String(m.presentCount||0)],
+      ['AGX TAOOM',String(m.taoomCount||0)],
+      ['MetalFX',String(m.metalfxCount||0)],
+      ['FramePacing',d.framePacing?String(d.framePacing.length)+' 条':null]
+    ]);
+    const stages=Object.entries(m.stages||{});
+    if(stages.length){
+      $('metalWrap').hidden=false;$('metalRows').replaceChildren();
+      for(const [name,s] of stages.sort((a,b)=>b[1].totalMs-a[1].totalMs)){
+        const tr=make('tr','');
+        for(const v of [name,String(s.count),fmt(s.totalMs,2),fmt(s.p50Ms,3),fmt(s.p95Ms,3),fmt(s.maxMs,3)]){
+          tr.appendChild(make('td','',v));
+        }
+        $('metalRows').appendChild(tr);
+      }
+    }
+  }
+  if(d.gpuInfo?.length||d.gpuCounters||d.ktraceInfo||d.pmi){
+    $('gpuPanel').hidden=false;
+    const g=(d.gpuInfo||[])[0]||{};
+    const gc=d.gpuCounters||{};
+    const aps=gc.apsSummary||{};
+    const kt=d.ktraceInfo||{};
+    const parts=[];
+    if(g.deviceName)parts.push('GPU '+g.deviceName+(g.gpuConfig?.gpu_type?' ('+g.gpuConfig.gpu_type+')':''));
+    if(aps.gpuFreqMHz)parts.push('APS '+fmt(aps.gpuFreqMHz.avg,1)+' MHz');
+    if(d.pmi)parts.push('PMI '+d.pmi.event+' @ '+d.pmi.threshold);
+    if(kt.format)parts.push('.ktrace v3 ('+(kt.chunkCount||0)+' chunks)');
+    txt('gpuTitle','硬件遥测与底层元数据'+(parts.length?' · '+parts.join(' · '):''));
+    const derived=gc.derivedCounters||{};
+    const dCats=derived.byCategory||{};
+    addKv('gpuMeta',[
+      ['GPU 核心',g.gpuConfig?.num_cores!=null?String(g.gpuConfig.num_cores):null],
+      ['AGX Tracecode',g.agxTracecodeVersion],
+      ['Profiles',g.supportedCounterProfiles?.length?g.supportedCounterProfiles.join(','):null],
+      ['GPU 计数器状态',gc.status],
+      ['采样档位',gc.profileMode],
+      ['APS 配置来源',gc.apsConfigSource?gc.apsConfigSource+' (Profile '+gc.profile+')':null],
+      ['APS 解码器',aps.decoderVariant],
+      ['APS 块 / 字节',aps.chunks?String(aps.chunks)+' chunks / '+(aps.bytes||0).toLocaleString()+' B':null],
+      ['APS 计数器包',aps.totalCounterPackets!=null?String(aps.totalCounterPackets):null],
+      ['GPU 实测频率',aps.gpuFreqMHz?fmt(aps.gpuFreqMHz.min,1)+' / '+fmt(aps.gpuFreqMHz.avg,1)+' / '+fmt(aps.gpuFreqMHz.max,1)+' MHz':null],
+      ['APS 解码错误',aps.chunks!=null?String(aps.decodeErrors||0):null],
+      ['原始硬件计数器',gc.rawCounterCount?String(gc.rawCounterCount)+' 项':null],
+      ['Instruments 派生指标',(derived.derivedCount??derived.evaluatedCount)?String(derived.derivedCount??derived.evaluatedCount)+' 项 / '+Object.keys(dCats).length+' 类':null],
+      ['RDE 计数器列',aps.rdeCounterCount?String(aps.rdeCounterCount):null],
+      ['RDE 样本',gc.samples?.length?String(gc.samples.length):null],
+      ['ktrace CLPC 瓦数轨',kt.format?(kt.clpcPowerRailsPresent?'已观测':'未出现（不推算）'):null],
+      ['PMU 平台',d.pmi?.silicon?.platform]
+    ]);
+    const catEntries=Object.entries(dCats);
+    if(catEntries.length){
+      $('gpuDerivedWrap').hidden=false;$('gpuDerivedRows').replaceChildren();
+      for(const [catKey,catVal] of catEntries){
+        const catName=Array.isArray(catVal)?catKey:(catVal.name||catVal.id||catKey);
+        const rows=Array.isArray(catVal)?catVal:(catVal.counters||[]);
+        for(const item of rows){
+          const tr=make('tr','');
+          const valStr=item.unit==='ratio'&&item.valuePct!=null
+            ?(fmt(item.valuePct,2)+' % ('+fmt(item.value,4)+')')
+            :fmt(item.value,item.value>=100?1:4);
+          for(const v of [catName,item.displayName||item.name,valStr,item.unit||'',item.source||'']){
+            tr.appendChild(make('td','',v));
+          }
+          $('gpuDerivedRows').appendChild(tr);
+        }
+      }
+    }
+    const grps=Object.entries(aps.counterGroupPackets||{});
+    if(grps.length){
+      $('gpuApsWrap').hidden=false;$('gpuApsRows').replaceChildren();
+      for(const [gid,cnt] of grps){
+        const tr=make('tr','');
+        tr.appendChild(make('td','','Group '+gid));
+        tr.appendChild(make('td','',String(cnt)));
+        $('gpuApsRows').appendChild(tr);
+      }
+    }
+    txt('gpuNote',gc.note||(gc.errors?.length?'DTGPUService 返回: '+gc.errors[0].description:''));
+  }
+  if(d.cpuCounters){
+    $('cpuPmcPanel').hidden=false;
+    const cc=d.cpuCounters, u=cc.universalMetrics||{}, rc=cc.recount||null;
+    txt('cpuPmcTitle','CPU 硬件 PMU 计数器'+(rc?' · Recount '+rc.mode:'')+' · '+(cc.events?.length||0)+' 项事件 · '+(cc.kpcEventsSeen||0).toLocaleString()+' 次硬件采样');
+    addKv('cpuPmcMeta',[
+      ['状态',cc.status],
+      ['活跃核数',cc.activeCpuCount!=null?String(cc.activeCpuCount):null],
+      ['IPC / CPI',u.ipc!=null?fmt(u.ipc,3)+' / '+fmt(u.cpi,3):null],
+      ['分支误预测率',u.branchMispredictRatePct!=null?fmt(u.branchMispredictRatePct,2)+' %':null],
+      ['分支误预测 MPKI',u.branchMispredictMpki!=null?fmt(u.branchMispredictMpki,2):null],
+      ['L1D 读未命中 MPKI',u.l1dLoadMissMpki!=null?fmt(u.l1dLoadMissMpki,2):null],
+      ['聚合活跃主频',u.aggregateActiveGHz!=null?fmt(u.aggregateActiveGHz,2)+' GHz':null],
+      ['单核均频',u.avgPerActiveCoreMHz!=null?fmt(u.avgPerActiveCoreMHz,0)+' MHz':null],
+      ['Recount 平台',rc?.platform]
+    ]);
+    if(rc?.metrics?.length){
+      $('cpuRecountWrap').hidden=false;$('cpuRecountRows').replaceChildren();
+      for(const m of rc.metrics){
+        const tr=make('tr','');
+        const cl=m.byCluster?Object.entries(m.byCluster).map(([k,v])=>k+'='+fmt(v,3)).join(', '):'—';
+        for(const v of [m.displayName||m.name,fmt(m.value,4),m.aggregation||'',cl]){
+          tr.appendChild(make('td','',v));
+        }
+        $('cpuRecountRows').appendChild(tr);
+      }
+    }
+    const totEntries=Object.entries(cc.totals||{});
+    if(totEntries.length){
+      $('cpuPmcWrap').hidden=false;$('cpuPmcRows').replaceChildren();
+      for(const [ev,val] of totEntries){
+        const tr=make('tr','');
+        tr.appendChild(make('td','',ev));
+        tr.appendChild(make('td','',Number(val).toLocaleString()));
+        $('cpuPmcRows').appendChild(tr);
+      }
+    }
+  }
+  if(d.hangs||d.syscalls||d.vmFaults||d.httpTransactions||d.runtimeTrace){
+    $('sysTracePanel').hidden=false;
+    const parts=[];
+    if(d.hangs)parts.push('Hangs '+(d.hangs.totalHangCount||0));
+    if(d.syscalls)parts.push('Syscalls '+(d.syscalls.totalCount||0).toLocaleString());
+    if(d.vmFaults)parts.push('VM Faults '+(d.vmFaults.totalCount||0).toLocaleString());
+    if(d.httpTransactions)parts.push('HTTP '+d.httpTransactions.length);
+    txt('sysTraceTitle','System Trace、App Hangs 与网络 · '+parts.join(' · '));
+    const rtDomains=d.runtimeTrace?.domains||{};
+    addKv('sysTraceMeta',[
+      ['Microhang / Hang / Severe',d.hangs?(d.hangs.microhangCount+' / '+d.hangs.hangCount+' / '+d.hangs.severeHangCount):null],
+      ['最长卡顿',d.hangs?.maxHangMs!=null?fmt(d.hangs.maxHangMs,1)+' ms':null],
+      ['BSD / Mach 系统调用',d.syscalls?(d.syscalls.bsdCount+' / '+d.syscalls.machCount):null],
+      ['系统调用 P95',d.syscalls?.p95Ms!=null?fmt(d.syscalls.p95Ms,3)+' ms':null],
+      ['VM 缺页总数 / P95',d.vmFaults?(d.vmFaults.totalCount+' / '+(d.vmFaults.p95Ms!=null?fmt(d.vmFaults.p95Ms,3)+' ms':'—')):null],
+      ['HTTP Transactions',d.httpTransactions?String(d.httpTransactions.length):null],
+      ['ANE / GCD / dyld',Object.keys(rtDomains).length?Object.entries(rtDomains).map(([k,v])=>k.toUpperCase()+'='+v.eventCount).join(', '):null]
+    ]);
+    if(d.hangs?.events?.length){
+      $('hangWrap').hidden=false;$('hangRows').replaceChildren();
+      for(const ev of d.hangs.events.slice(0,100)){
+        const tr=make('tr','');
+        for(const v of [fmt(ev.ms,1),fmt(ev.durMs,1),ev.severity,String(ev.tid)]){
+          tr.appendChild(make('td','',v));
+        }
+        $('hangRows').appendChild(tr);
+      }
+    }
+    if(d.syscalls?.topSyscalls?.length){
+      $('syscallWrap').hidden=false;$('syscallRows').replaceChildren();
+      for(const sc of d.syscalls.topSyscalls.slice(0,25)){
+        const tr=make('tr','');
+        for(const v of [sc.kind.toUpperCase()+' #'+sc.syscallNumber,String(sc.count),fmt(sc.totalMs,2),fmt(sc.maxMs,3)]){
+          tr.appendChild(make('td','',v));
+        }
+        $('syscallRows').appendChild(tr);
+      }
+    }
+    const vmEntries=Object.entries(d.vmFaults?.byFaultType||{});
+    if(vmEntries.length){
+      $('vmFaultWrap').hidden=false;$('vmFaultRows').replaceChildren();
+      for(const [ftype,st] of vmEntries){
+        const tr=make('tr','');
+        for(const v of [ftype,String(st.count),fmt(st.totalMs,2),fmt(st.maxMs,3)]){
+          tr.appendChild(make('td','',v));
+        }
+        $('vmFaultRows').appendChild(tr);
+      }
+    }
+  }
 }
 function hudPanel(){
   if(!d.hud?.length)return;
@@ -315,6 +616,11 @@ for(const [id,count] of Array.from(tc.entries()).sort((a,b)=>b[1]-a[1])){
    let option=make('option','',(d.threadNames[id]||'Thread')+' / '+id+' · '+count);option.value=id;$('threads').appendChild(option);
 }
 $('threads').onchange=refreshStacks;
-txt('footer',d.samples.length?'CPU '+d.interval+' ms · 主程序地址解析 '+d.symbols.resolved+'/'+d.symbols.unique+' · UUID '+d.uuid:'未录制调用栈');
-build();fillGroups();hudPanel();reset();
+const sampleFooter=d.samples.length
+  ?(d.samplingMode==='pmi'
+      ?'CPU PMI '+(d.pmi?.event||'PMU')+' @ '+(d.pmi?.threshold||'?')+' · 主程序地址解析 '+d.symbols.resolved+'/'+d.symbols.unique+' · UUID '+d.uuid
+      :'CPU '+d.interval+' ms · 主程序地址解析 '+d.symbols.resolved+'/'+d.symbols.unique+' · UUID '+d.uuid)
+  :(isSystem?'整机设备级遥测（未绑定单个进程调用栈）':'未录制调用栈');
+txt('footer',sampleFooter);
+build();fillGroups();hudPanel();telemetryPanels();reset();
 </script></body></html>

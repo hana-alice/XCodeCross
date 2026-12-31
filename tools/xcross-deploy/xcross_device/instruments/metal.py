@@ -9,7 +9,7 @@ import shutil
 import sys
 
 from ..session import lockdown_context
-from .target import device, instruments, target_config
+from .target import device, instruments, resolve_bundle_usb, target_config, usb_device_meta
 
 
 def directories(project, directory=None):
@@ -165,9 +165,19 @@ async def captured_path(afc, existing, pc, bid, pid, roots):
 
 
 async def main(args):
-    cfg = target_config(args.config, stacks=False)
-    roots = directories(args.project if args.project is not None else cfg["executable"], args.directory)
-    u, version, flag = await device(cfg)
+    if args.config is not None:
+        cfg = target_config(args.config, stacks=False)
+        if getattr(args, "udid", None):
+            cfg["udid"] = args.udid
+        roots = directories(args.project if args.project is not None else cfg["executable"], args.directory)
+        u, version, flag = await device(cfg)
+    else:
+        meta = await usb_device_meta(getattr(args, "udid", None))
+        u = meta["udid"]
+        version = meta["ios"]
+        cfg = await resolve_bundle_usb(u, args.bundle_id)
+        flag = cfg["metalFlag"]
+        roots = directories(args.project if args.project is not None else cfg["executable"], args.directory)
     if args.action == "capture" and flag is not True:
         raise ValueError("未确认 MetalCaptureEnabled=true，未启动应用。需要打包时启用该选项的测试版。")
     from pymobiledevice3.services.house_arrest import HouseArrestService

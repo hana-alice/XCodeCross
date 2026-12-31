@@ -7,7 +7,20 @@ import json
 import re
 from collections import defaultdict
 
-from .target import device, instruments, running, target_config
+from .target import (
+    build_zero_config,
+    device,
+    instruments_session,
+    parse_remote_address,
+    resolve_bundle_dvt,
+    resolve_bundle_usb,
+    resolve_pid_info,
+    rsd_device_meta,
+    running,
+    target_config,
+    usb_device_meta,
+    verify_pid_unchanged,
+)
 
 # Selected VM_MEMORY_* constants in XNU osfmk/mach/vm_statistics.h.
 TAGS = {
@@ -120,18 +133,59 @@ def save(data, out):
 async def run(args):
     from pymobiledevice3.services.dvt.instruments.vm_tracking import VMTracking
 
-    cfg = target_config(args.config, stacks=False)
-    udid, version, _ = await device(cfg)
-    bid = cfg["installed_bundle_id"]
+    if args.config is not None:
+        cfg = target_config(args.config, stacks=False)
+        if getattr(args, "udid", None):
+            cfg["udid"] = args.udid
+        remote_addr = parse_remote_address(getattr(args, "remote_address", None))
+        wireless = bool(getattr(args, "wireless", False) or remote_addr is not None)
+    else:
+        cfg = build_zero_config(args, stacks=False)
+        remote_addr = cfg["remote_address"]
+        wireless = cfg["wireless"]
+
+    mode = cfg["mode"]
+    udid = cfg.get("udid")
+    version = ""
+    if not wireless:
+        if mode == "config":
+            udid, version, _ = await device(cfg)
+        else:
+            meta = await usb_device_meta(udid)
+            udid = meta["udid"]
+            version = meta["ios"]
+            if mode == "bundle":
+                cfg.update(await resolve_bundle_usb(udid, cfg["installed_bundle_id"]))
+
+    bid = cfg.get("installed_bundle_id")
     pid = None
+    pid_info = None
     samples = []
     for i in range(2 if args.interval else 1):
         if i:
             await asyncio.sleep(args.interval)
         # A new service requests a full snapshot. Address-only deltas can
         # refer to multiple overlapping regions that share a start address.
-        async with instruments(udid) as (dvt, pc):
-            current = await running(pc, bid, args)
+        async with instruments_session(udid, wireless=wireless, remote_address=remote_addr) as (
+            rsd,
+            dvt,
+            pc,
+            _transport,
+        ):
+            if wireless and not version:
+                version = rsd_device_meta(rsd)["ios"]
+                if mode == "bundle":
+                    cfg.update(await resolve_bundle_dvt(dvt, bid))
+            if mode == "pid":
+                current_info = await resolve_pid_info(dvt, int(cfg["pid"]))
+                current = current_info["pid"]
+                if pid_info is not None:
+                    await verify_pid_unchanged(dvt, pid_info)
+                else:
+                    pid_info = current_info
+                    cfg.setdefault("executable", pid_info["name"])
+            else:
+                current = await running(pc, bid, args)
             if pid is not None and current != pid:
                 raise ValueError("快照前进程已变更")
             pid = current
@@ -140,13 +194,15 @@ async def run(args):
             async with VMTracking(dvt) as service:
                 stamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
                 sample = summarize(await service.snapshot(pid))
-                if await pc.process_identifier_for_bundle_identifier(bid) != pid:
+                if mode == "pid":
+                    await verify_pid_unchanged(dvt, pid_info)
+                elif await pc.process_identifier_for_bundle_identifier(bid) != pid:
                     raise ValueError("快照期间目标进程已变更")
                 samples.append({"recorded": stamp, **sample})
     save(
         {
-            "app": cfg["executable"],
-            "build": cfg["build_number"],
+            "app": cfg.get("executable") or str(bid or f"pid-{pid}"),
+            "build": cfg.get("build_number", ""),
             "ios": version,
             "pid": pid,
             "snapshots": samples,

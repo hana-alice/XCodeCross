@@ -27,7 +27,10 @@ def clean(value):
 def write(data, output):
     pid = str(data["pid"])
     name = clean(data["app"])
-    interval = str(int(data["interval"] * 1_000_000))
+    if data.get("samplingMode") == "pmi" or data.get("interval") is None:
+        weight_text = str(int((data.get("pmi") or {}).get("threshold") or 1))
+    else:
+        weight_text = str(int(data["interval"] * 1_000_000))
     schema = Element("schema", name="time-profile")
     for kind, label in COLUMNS:
         col = SubElement(schema, "col")
@@ -67,7 +70,7 @@ def write(data, output):
             SubElement(row, "core", fmt="Unknown")
             state = "Running" if data.get("stackFormat") == "arm64-kperf-running-v1" else "Unknown"
             SubElement(row, "thread-state", fmt=state)
-            SubElement(row, "weight").text = interval
+            SubElement(row, "weight").text = weight_text
             trace = SubElement(row, "backtrace")
             # WPA expects the leaf first. The interned recording is root first.
             for ix in reversed(indices):

@@ -1,10 +1,44 @@
 # 在 Windows 上录制 iPhone 性能
 
-`xcross instruments` 通过 USB 使用 iPhone 的开发者服务。本地可以直接采集、符号化和分析。采集器输出 HTML、CSV、Perfetto、Speedscope 和 WPA 可读文件。它不生成 Apple 原生的 `.trace`，也不包含 Xcode 的 GPU 回放器。
+`xcross instruments` 可直接在 Windows 上连接已配对的 iOS 17+ iPhone/iPad（USB 或已配对的无线 RemotePairing RSD 隧道），支持**零配置整机/单进程指标录制**、硬件能力探测、本地 Mach-O 符号化调用栈和 Metal 跟踪取回。采集器输出 HTML、CSV、Perfetto、Speedscope 和 WPA 可读文件。它不生成 Apple 原生的 `.trace`，也不包含 Xcode 的 GPU 回放器。
 
-## 开始录制
+## 快速开始（Windows 零配置）
 
-使用已配对、解锁、开启开发者模式的 iOS 17 及以上设备。先按照[真机调试环境](windows-ios-debug.md#1-最小环境和连接)准备 Windows 设备桥和开发者镜像。以下命令在仓库根目录的 PowerShell 中运行，使用设备桥已有的 `pymobiledevice3==11.84.0`。建议使用 Python 3.12。
+使用已配对、解锁、开启开发者模式的 iOS 17 及以上设备。先按照[真机调试环境](windows-ios-debug.md#1-最小环境和连接)准备 Windows 设备桥（`pymobiledevice3==11.84.0`）和开发者镜像。以下命令在仓库根目录的 PowerShell 中直接运行，**无需先编写 `--config` JSON**：
+
+```powershell
+$xc = '.\bin\xcross.cmd'
+
+# 1. 只读探测设备支持的 Instruments 服务、GPU 硬件/Profile 与 CPU PMU/KPEP 目录
+& $xc instruments probe
+
+# 1b. 发现当前连接 iPhone/iPad 的 CPU PMU 事件、Recount 模式、GPU 13 类派生计数器与 Instruments 模板
+& $xc instruments counters
+& $xc instruments counters --category templates   # 完全离线查看 13 套 Instruments 模板
+
+# 2. 列出已安装应用的 Bundle ID，或正在运行的应用 PID
+& $xc instruments apps
+& $xc instruments processes --apps-only
+
+# 3. 按 Xcode Instruments 模板预设一键整机或单进程采集（跨任意 iPhone/iPad 零硬编码）
+& $xc instruments record --system --template gpu-counters --seconds 8
+& $xc instruments record --system --template cpu-counters --cpu-counter-mode bottlenecks --seconds 8
+& $xc instruments record --system --template all --seconds 12
+
+# 4. 直接按运行中的 PID 或 Bundle ID 采集（无需 --config，自动以指标+扩展遥测模式运行）
+& $xc instruments record --pid <PID> --template game-performance --seconds 12
+& $xc instruments record --bundle-id <BUNDLE_ID> --seconds 12 --all-telemetry
+
+# 5. 物理拔掉 USB 后，通过已配对的无线 RemotePairing RSD 隧道采集正式 Power Profiler 功耗
+& $xc instruments probe --wireless
+& $xc instruments record --system --wireless --seconds 15 --power-profiler --thermal --hitches --metal-trace
+# 如 Bonjour 发现受限，也可显式指定已配对地址（隐含 --wireless）：
+# & $xc instruments record --system --remote-address '[fe80::...]:<PORT>' --seconds 15 --power-profiler
+```
+
+## 带 `--config` 的开发版符号化录制
+
+需要绑定具体开发版构建并符号化 CPU 调用栈时，可继续使用 `xcross debug` 配置文件（也可在 `--bundle-id` / `--pid` 模式下直接传入 `--binary`、`--dsym` 和 `--device-support`）：
 
 ```powershell
 $xc = '.\bin\xcross.cmd'
@@ -14,14 +48,15 @@ Copy-Item .\examples\ios-instruments.json $cfg
 & $xc instruments record --config $cfg --seconds 15 --schedule --gauges
 ```
 
-也可复用 `xcross debug` 配置。配置文件内相对路径以该文件所在目录为准。命令行 `--out` 相对于当前工作目录。默认在当前目录的 `xcross-runs` 下新建时间戳目录，已有目录不会被覆盖。
+配置文件内相对路径以该文件所在目录为准。命令行 `--out` 相对于当前工作目录。默认在当前目录的 `xcross-runs` 下新建时间戳目录，已有目录不会被覆盖。
 
 | 条件 | 配置方式 |
 | --- | --- |
-| 手机已有开发版 | `installed_bundle_id` 必须是签装后的完整 ID，`executable` 对应 CFBundleExecutable，`build_number` 是字符串形式的 CFBundleVersion。不会猜测团队后缀。多台 USB 设备时加 `udid` |
-| 仅看进程、调度和设备指标 | 只需上述字段，加 `--counters-only`。默认不启动应用，`--foreground` 请求已有进程回到前台。仅在明确指定 `--launch` 且目标未运行时启动 |
-| 还需要调用栈与源码行 | `binary` 指向 arm64 主程序，`dsym` 指向匹配的 dSYM。采样前校验主程序、符号和运行中映像的 UUID。`--symbolizer` 可直接指定 llvm-symbolizer.exe，也可填写 `llvm_bin` 或设置 `XCROSS_LLVM_BIN` |
-| 项目和引擎分离 | `source_map` 按最长前缀映射编译机到 Windows 的源码目录。`frameworks` 可提供随包框架，`device_support` 可指向以当前系统构建号命名且包含 Symbols 的 DeviceSupport 目录。未匹配的映像保留未知帧 |
+| 不需要调用栈，想直接采样整机或任意运行中 App | 直接使用 `--system`、`--pid <PID>` 或 `--bundle-id <ID>`，无需 `--config`；多台设备时加 `--udid`，拔线测功耗加 `--wireless`（或 `--remote-address`） |
+| 手机已有开发版且希望校验构建 | `--config` 中的 `installed_bundle_id` 必须是签装后的完整 ID，`executable` 对应 CFBundleExecutable，`build_number` 是字符串形式的 CFBundleVersion。不会猜测团队后缀。多台 USB 设备时加 `udid` |
+| 仅看进程、调度和设备指标 | 使用 `--bundle-id` / `--pid`（默认无栈），或在 `--config` 下加 `--counters-only`。默认不启动应用，`--foreground` 请求已有进程回到前台。仅在明确指定 `--launch` 且目标未运行时启动 |
+| 还需要调用栈与源码行 | `binary`（或 `--binary`）指向 arm64 主程序，`dsym`（或 `--dsym`）指向匹配的 dSYM。采样前校验主程序、符号和运行中映像的 UUID。`--symbolizer` 可直接指定 llvm-symbolizer.exe，也可填写 `llvm_bin` 或设置 `XCROSS_LLVM_BIN` |
+| 项目和引擎分离 | `source_map` 按最长前缀映射编译机到 Windows 的源码目录。`frameworks` 可提供随包框架，`device_support`（或 `--device-support`）可指向以当前系统构建号命名且包含 Symbols 的 DeviceSupport 目录。未匹配的映像保留未知帧 |
 
 录制不会使用配置中的取包、编译、签名或安装命令。`--seconds` 支持 3 到 60 秒。`--sample-ms` 可取 1、2、5、10，默认 5。建议从 10 到 15 秒开始，频率越高或打开调度后，采集开销越大。若缓冲达到 96 MiB，缩短录制或降低栈采样频率。
 
@@ -106,8 +141,49 @@ wpaexporter.exe -nodefault -addsearchdir $plugins -listplugins
 
 兼容构建只包含 CPU Usage (Sampled) 表，使用普通层级栈列。其他分析表需使用官方兼容版本。常规录制、HTML、Perfetto 和 Speedscope 均不依赖 WPA。
 
+## Instruments 等价功能分类、模板预设与硬件计数器（设备无关）
+
+`xcross instruments` 按连接设备运行期真实暴露的接口动态发现能力（不针对特定机型、芯片、刷新率或系统版本硬编码），可在任意已配对的 iOS 17–26+ iPhone / iPad（A12–A19+、M1–M4 iPad、ProMotion 10–120 Hz、APS 与传统 RDE GPU）上按 Xcode Instruments 功能分类采集指标：
+
+```powershell
+# 发现当前设备可用的 CPU PMU / Recount / GPU 13 类计数器与模板预设
+& $xc instruments counters
+
+# GPU Counters：切换档位（auto / one-pass / ray-tracing / shader-timeline / legacy-rde / shader-profiler）
+& $xc instruments record --system --template gpu-counters --gpu-profile one-pass --seconds 10
+
+# CPU Counters：自动读取当前设备的 kpepDatabase + allAnalysisModes，无需 --binary/--dsym
+& $xc instruments record --system --template cpu-counters --cpu-counter-mode bottlenecks --seconds 10
+& $xc instruments record --system --cpu-counters --pmc-events CORE_ACTIVE_CYCLE,INST_ALL,BRANCH_MISPRED_NONSPEC --seconds 10
+
+# System Trace / App Hangs / Network / Game Performance / 全量采集
+& $xc instruments record --pid <PID> --template system-trace --seconds 12
+& $xc instruments record --pid <PID> --template hangs --seconds 12
+& $xc instruments record --pid <PID> --template network --seconds 12
+& $xc instruments record --system --template all --seconds 12
+
+# 使用硬件周期中断（CPU Profiler / PMI, tk=2）替代定时采样（需 --config 或 --binary/--dsym）
+& $xc instruments record --config $cfg --seconds 12 --cpu-pmi 1000000 --pmc-event CORE_ACTIVE_CYCLE
+```
+
+| 选项 / 模板 | 数据来源（DTX / kdebug / Signpost） | 输出文件与说明 |
+| --- | --- | --- |
+| `counters` / `probe` | `DeviceInfo`（`kpepDatabase`、`allAnalysisModes`、`hardwareInformation`）+ `DTGPUService.requestDeviceGPUInfo` + DTX `supported_identifiers` + 内置 13 类 GPU 派生目录 | 动态列出当前连接设备的 CPU PMU 固定/可配置计数器数、KPEP 事件与别名、原生 Recount 子模式、GPU 档位、13 类 Instruments GPU 计数器分类与 `--template` 预设 |
+| `--template <name>` | 13 套 Instruments 模板预设：`time-profiler`、`cpu-profiler`、`cpu-counters`、`activity-monitor`、`system-trace`、`metal-system-trace`、`gpu-counters`、`animation-hitches`、`power-profiler`、`game-performance`、`network`、`hangs`、`all` | 自动展开对应的设备级与进程级开关（`--system` 模式下自动跳过单进程独占项） |
+| `--gpu-counters` / `--gpu-profile` / `--aps-config` | `com.apple.instruments.server.services.gpu`（`DTGPUService`，含 `configureAPS:`、`setAPSCounterConfig:`、多源 `msgType=8/9` 流与 `enableShaderProfiler`） | 始终采集 `gpuInfo`（含 `pixel-width`/`pixel-height`、核心数、L2 bank 数、AGX tracecode、支持的 Profile）。支持 `--gpu-profile auto\|one-pass\|ray-tracing\|shader-timeline\|legacy-rde\|shader-profiler`。对 Apple Silicon G15–G19 解码 APS USC 比特流（G15–G17 `tok=10`、G18–G19 `tok=10`+`tok=18`）与 `src=0` RDE 原始列，实时解包硬件原始位域并结合当前设备的 `GPUConfigurationVariables` 求值已验证的 Xcode 27.2 GPU 派生计数器公式（仅在全部依赖原始计数器与硬件变量均真实观测到时输出，绝不伪造），按 Xcode Instruments **13 个 GPU 功能分类**（GPU, Geometry, Fragment, Compute, Memory, Bandwidth, Cache, Limiter, Occupancy, Utilization, Ray Tracing, Shader, Performance）写入 `gpu-derived-counters.csv`、`gpu-aps-timeline.csv`、`gpu-counters.csv`、Perfetto 与 HTML。未知未来芯片保留 `aps_config_required` 诚实降级或支持 `--aps-config` 覆盖 |
+| `--cpu-counters` / `--pmc-events` / `--cpu-counter-mode` | `coreprofilesessiontap` 硬件 PMC 触发器（`tk=1` 定时或 `tk=2` PMI，下发 `ta=[[0],[2],[4, ev, "", 0], ...]`）+ 内联解码 `PERF_KPC_Data`（`0x2506000c` `flags=1/2` 最多 8 槽） | 动态读取连接设备自身的 `kpepDatabase` 与 `allAnalysisModes`，解析别名与可配置计数器上限（不硬编码 A18 8 槽或固定事件名），计算按核单调增量、通用架构指标（IPC、CPI、分支误预测率/MPKI、L1D/L1I MPKI、聚合活跃主频）并用安全 AST 求值器计算设备原生 Recount 模式（支持标量及 `efficiency`/`performance` 集群常量）。写入 `cpu-counters.csv`、`cpu-recount.csv`、Perfetto `cpu-counters` 轨与 HTML；无需 `--binary`/`--dsym` |
+| `--syscalls` / `--vm-faults` / `--hangs` / `--ane` / `--gcd` / `--dyld` | `coreprofilesessiontap` 内联 kdebug 跟踪器：BSD/Mach 系统调用（`0x04,0x0c` / `0x01,0x0c`）、VM 缺页（`0x01,0x30`）、CFRunLoop 卡顿（`0x21,0x11`，按 Xcode 阈值 Microhang >=250ms / Hang >=500ms / Severe Hang >=2000ms）、ANE/GCD/dyld | 写入 `syscalls.csv`、`vm-faults.csv`、`hangs.csv`、Perfetto 持续区间与 HTML 面板，不落盘整机原始 `kd_buf` |
+| `--http-trace` | `activitytracetap`（`enableHTTPArchiveLogging=True`）订阅 `com.apple.CFNetwork.Instruments` (`HTTP Transactions`) | 仅提取结构化数值指标写入 `http-transactions.csv` 与 Perfetto，**严格丢弃 URL、Host、Header、Cookie 与正文** |
+| `--power-profiler` | `activitytracetap`（`enablePowerlogLogging=True` + 全表解码 `os-signpost` / `os-signpost-arg`）订阅 `com.apple.PerfPowerMetricMonitor` 与 `com.apple.StateReporting.*` | 写入 `power-metrics.csv` 与 `perfetto.json` Power 计数器轨。**注意：当 `Charging_State=1`（USB/充电连接）时，`System_Power_Usage` 通常为 0 %/hr，报告会显式标记为 USB 诊断遥测，不可当作物理拔线后的正式功耗 A/B** |
+| `--thermal` | `coreprofilesessiontap` kdebug `0x2b, 0x65, 0x3`（并与 `--power-profiler` 的 `Thermal_State` 合并） | 写入 `thermal.csv` 与 Perfetto 瞬时事件，按 `0=Nominal / 10=Fair / 20=Serious / 30..50=Critical / 100=Unknown` 映射 |
+| `--hitches` | `coreprofilesessiontap` kdebug `0x31, 0xca`（VSync `0x0`、Server Render `0x2`、Server Decode `0x3`、Frame Stall `0x78` / `0x91`） | 写入 `hitches.csv` 与 Perfetto 区间轨；原生支持 ProMotion 10–120 Hz 动态刷新率（按滑动 VSync 周期自适应分类掉帧与 `Low / Moderate / High` 严重度，输出 `minRefreshHz`/`maxRefreshHz`/`variableRefresh`） |
+| `--metal-trace` | `coreprofilesessiontap` kdebug `0x85, *`（Client CmdBuffer/Encoder、IOGPU、AGX `0x90` Vertex/Fragment/Compute Kick & `0x93` Submit、MetalFX `0xC2`）与 CA Present | 写入 `metal-trace.csv`、Perfetto `Metal/AGX` 区间轨及 HTML 分阶段 P50/P95/Max 统计 |
+| `--frame-pacing` | `activitytracetap` 订阅 `com.apple.FramePacing` / `CAMetalLayer` / `AGXSignposts`；配合 `--launch` 冷启动注入 `METAL_PERFORMANCE_PER_FRAME_SIGNPOSTS=1` 等环境变量 | 写入 `capture.json` 的 `framePacing` 数组 |
+| `--raw-ktrace` | 主录制结束并释放 kperf 后，打开短时 `curkt=True` 会话读取 `.ktrace` v3（`0x55aa0300`）TLV 块（`0x8013`、`0x8006`、`0x8008`、`0x8002`） | 写入 `capture.json` 的 `ktraceInfo`；仅在设备真实发出 CLPC 分轨块时记录 mW 字段，缺失时显式标记 `clpcPowerRailsPresent=false`，绝不推算 |
+| `--cpu-pmi` / `--pmc-event` / `--recount-mode` | `coreprofilesessiontap` 硬件 PMI 触发器（`tk=2`、`pmiem`、`pmiet`）与 `kpepDatabase` / `allAnalysisModes` | 替代定时采样采集硬件周期中断调用栈（可同时附加 `--cpu-counters`）；Speedscope 与 WPA 自动按 PMI 周期权重输出，不误标为毫秒定时器 |
+
 ## 验证边界
 
-Windows 和 iOS 26.0.1 真机验证覆盖定时运行栈、设备图形指标、调度与就绪配对、网络计数和能耗评分、两次独立 VM 快照、泄漏计数、Metal 清单和禁用时的拒绝路径。校验包括用 Perfetto 导入，核对 Speedscope schema，以及用本机 WPAExporter 和兼容插件回读每条采样的时间、线程、栈和权重。
-
-堆分配聚合、HUD 帧解析、GPU 跟踪文件与目录包复制有离线验证。尚未用支持这些功能的测试进程完成分配跟踪冷启动、真实 HUD 逐帧录制和新 `.gputrace` 生成。没有验证 dyld 首帧、完整的 Metal System Trace、硬件周期剖析或 Xcode 所有模板。设备服务与版本差异可能导致个别通道不可用。
+- **真机实测记录（iPhone 16 Plus / `iPhone17,4` / A18 `t8140` / G17A / iOS 26.0.1 `23A355`）**：上述单机实测仅代表该设备的验证证据，并非工具前提。已实测覆盖 `probe`、`counters`、`--template` 预设、`--power-profiler`、`--thermal`、`--hitches`、`--metal-trace`、`--raw-ktrace`、`--gpu-counters`（自动 APS Profile 13/14 握手、5 核 APS USC 比特流零错误解码、硬件位域解包与 13 类派生 GPU 指标求值）、`--cpu-counters`（实机 `PERF_KPC_Data` 硬件 PMU 采样、IPC 与原生 Recount 模式求值）、`--syscalls`/`--vm-faults`/`--hangs`/`--http-trace`、`CORE_ACTIVE_CYCLE` 硬件 PMI（`tk=2`）、定时运行栈、设备图形指标、调度与就绪配对、网络计数、能耗评分、VM 快照、泄漏计数与 Metal 清单。
+- **多机型离线夹具验证**：覆盖跨代 GPU（G15A/B/C、G16、G17A、G17G、G17SCD、G18 `tok=10`+`tok=18`、G19 `tok=10`+`tok=18`、传统非 APS RDE GPU、未来未收录芯片 G25 诚实降级）、跨代 CPU SoC（6-PMC `t8101`、8-PMC `t8140`、未来未知 SoC `t8160` 动态别名回退与 Recount E/P 集群常量求值）、ProMotion 10–120 Hz 动态刷新率卡顿分级、App Hangs 250/500/2000 ms 分级、BSD/Mach 系统调用与 VM 缺页跟踪、CFNetwork HTTP 隐私过滤（确保不留存 URL/Header）、13 套 `--template` 展开、以及可选 DTX 通道缺失时的优雅降级。
+- **已知边界**：G18/G19 的 APS USC 位域解包基于 Xcode 27.2 `GPUPlugin` 二进制静态/模拟验证与离线夹具验证，尚未在物理 G18/G19 真机实测；USB 连接下 `Power Profiler` 仅能作为连通性/能力诊断；不生成 Apple 原生 `.trace` 打包或回放 `.gputrace`。不同 iOS 版本或芯片缺失个别可选通道时会记录告警并继续采集其余可用通道。

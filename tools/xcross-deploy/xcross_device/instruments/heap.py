@@ -6,7 +6,20 @@ from datetime import datetime
 import json
 import time
 
-from .target import device, instruments, running, target_config
+from .target import (
+    build_zero_config,
+    device,
+    instruments_session,
+    parse_remote_address,
+    resolve_bundle_dvt,
+    resolve_bundle_usb,
+    resolve_pid_info,
+    rsd_device_meta,
+    running,
+    target_config,
+    usb_device_meta,
+    verify_pid_unchanged,
+)
 
 MAX_EVENTS = 1_000_000
 
@@ -78,15 +91,52 @@ async def launch_for_allocations(pc, bid, service):
 
 
 async def run(args):
-    cfg = target_config(args.config, stacks=False)
-    udid, version, _ = await device(cfg)
-    bid = cfg["installed_bundle_id"]
-    async with instruments(udid) as (dvt, pc):
+    if args.config is not None:
+        cfg = target_config(args.config, stacks=False)
+        if getattr(args, "udid", None):
+            cfg["udid"] = args.udid
+        remote_addr = parse_remote_address(getattr(args, "remote_address", None))
+        wireless = bool(getattr(args, "wireless", False) or remote_addr is not None)
+    else:
+        cfg = build_zero_config(args, stacks=False)
+        remote_addr = cfg["remote_address"]
+        wireless = cfg["wireless"]
+
+    mode = cfg["mode"]
+    udid = cfg.get("udid")
+    version = ""
+    if not wireless:
+        if mode == "config":
+            udid, version, _ = await device(cfg)
+        else:
+            meta = await usb_device_meta(udid)
+            udid = meta["udid"]
+            version = meta["ios"]
+            if mode == "bundle":
+                cfg.update(await resolve_bundle_usb(udid, cfg["installed_bundle_id"]))
+
+    bid = cfg.get("installed_bundle_id")
+    pid_info = None
+    async with instruments_session(udid, wireless=wireless, remote_address=remote_addr) as (
+        rsd,
+        dvt,
+        pc,
+        _transport,
+    ):
+        if wireless:
+            version = rsd_device_meta(rsd)["ios"]
+            if mode == "bundle":
+                cfg.update(await resolve_bundle_dvt(dvt, bid))
         stamp = datetime.now().astimezone().isoformat(timespec="seconds")
         if args.command == "leaks":
             from pymobiledevice3.services.dvt.instruments.leaks import Leaks
 
-            pid = await running(pc, bid, args)
+            if mode == "pid":
+                pid_info = await resolve_pid_info(dvt, int(cfg["pid"]))
+                pid = pid_info["pid"]
+                cfg.setdefault("executable", pid_info["name"])
+            else:
+                pid = await running(pc, bid, args)
             if not await pc.is_debuggable(pid):
                 raise ValueError("泄漏扫描需要允许调试的开发应用")
             print(f"正在扫描 PID {pid}，堆扫描可能暂停应用。", flush=True)
@@ -102,11 +152,13 @@ async def run(args):
             async with Allocations(dvt) as tracker:
                 pid = await launch_for_allocations(pc, bid, tracker)
                 result = await collect(tracker, AllocationStatistics(), args.seconds)
-        if await pc.process_identifier_for_bundle_identifier(bid) != pid:
+        if mode == "pid":
+            await verify_pid_unchanged(dvt, pid_info)
+        elif await pc.process_identifier_for_bundle_identifier(bid) != pid:
             raise ValueError("堆诊断期间目标进程已变化，已放弃本次结果")
     data = {
-        "app": cfg["executable"],
-        "build": cfg["build_number"],
+        "app": cfg.get("executable") or str(bid or f"pid-{pid}"),
+        "build": cfg.get("build_number", ""),
         "pid": pid,
         "ios": version,
         "recorded": stamp,
