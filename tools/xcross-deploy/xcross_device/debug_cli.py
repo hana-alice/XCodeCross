@@ -110,7 +110,7 @@ async def _debug(action: str, c: dict[str, Any], quiet: bool) -> dict[str, Any]:
         app = None if action == "check" else await _app(c, udid)
         result = await live_session(
             target, udid, app, [breakpoint] if breakpoint else [], interactive=action == "attach",
-            launch_args=c.get("launch_args"), **options,
+            launch_args=c.get("launch_args"), foreground=c.get("foreground", False), **options,
         )
     if result["returncode"] or (action != "attach" and not result.get("report")):
         raise XCrossDeviceError(

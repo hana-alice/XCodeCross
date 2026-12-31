@@ -118,6 +118,8 @@ $cfg = '.\examples\game.local.json'
 
 大型 UE 工程生成 dSYM 时可能占用大量内存。可先用 `dsymutil --linker classic -j 1`，或用 `--dump-debug-map` 导出链接记录，保留原二进制路径、架构和所需模块的完整对象条目，再用 `dsymutil -y --linker classic -j 1 --verify-dwarf=output` 生成部分符号。记录选取的模块，在本机验证实际要用的断点。UUID 相同不能保证每个模块都有源码行号。
 
+同时保留手机原版和本机新构建时，给每个 UUID 分开保存主程序、dSYM 和调试配置。可以在一个独立的 C++ 函数里做一次可观察的改动，增量构建后检查反汇编、主程序 UUID、导出表和加载库列表。新符号通过 `offline` 后再切换本机的构建记录。若链接输出已改变而 dSYM 尚未就绪，暂停使用旧记录。即使版本号相同，同一函数的首个可断行也可能随编译器和优化选项变化。
+
 内置 UE 入口选择 UBT 的 `.exe` 或 `dotnet + .dll`，传入 iOS arm64、`-ForceDebugInfo` 和子进程 SDK 环境。可用 `ubt`、`dotnet` 覆盖自动发现。**要求引擎已有 Windows 本地 iOS 工具链支持**，普通 UBT 可能仍请求远程构建。XCodeCross 不会自动修改引擎、同步项目、烘焙资源或推断项目私有参数。未适配时使用构建系统提供的产物，或显式接入项目已有的 Windows 构建程序。
 
 ```json
@@ -282,6 +284,7 @@ if ($LASTEXITCODE -ne 0) { throw '更新未确认，请核对设备状态' }
 - `offline` 不连手机。核对断点位置、主模块 UUID、函数名和行号。优化或内联可能让 LLDB 把断点移动到相邻行。精确行校验失败时，检查源码版本或选择可执行行。
 - `smoke` 优先附加正在运行的进程。未运行时用 DVT 挂起启动，再按 PID 附加。`launch_args` 只用于新启动。测试自动继续，命中后输出调用栈并分离。要求实际断点停止、断点编号、PID、主程序 UUID 以及指定的行号和函数都匹配。仅第一次附加产生的 `SIGSTOP` 不算命中。把 App 放到前台，执行能到达断点的操作。
 - `attach` 把终端交给交互式 LLDB。有 `breakpoint` 时继续到断点，不填时停在附加位置。可用 `thread backtrace`、`frame variable`、`register read`、`continue`，结束用 `process detach` 后 `quit`。交互模式不支持 `--json`。
+- 已有可调试进程在后台时，游戏可能暂停执行帧循环。可用 `& $xc debug smoke --config $cfg --foreground --json`，交互调试用 `& $xc debug attach --config $cfg --foreground`。该命令行选项让 DVT 请求切回前台，保留原进程，不重传启动参数。返回的 PID 必须与原 PID 相同。若 App 尚未运行，仍按原流程挂起启动。设备锁屏时请先解锁。切回前台无法重新触发已执行过的启动代码。
 - 已有适配的设备符号可将 `device_support` 指向包含 `Symbols/usr/lib` 与 `Symbols/System/Library` 的目录，按设备和系统构建号区分。没有时省略该项。本次 Windows LLDB 22.1.5 与 iOS 26.0.1 实测，两种方式都能命中同一 C++ 源码断点。一次有缓存约 27 秒，一次无缓存约 92 秒，均为 LLDB 日志记录的时间范围。设备和应用不同，耗时会变化。没有缓存时系统库符号、Objective-C 单步可能受限。系统符号不能替代 App 的 dSYM。
 
 ### 路径和覆盖规则
@@ -309,6 +312,8 @@ if ($LASTEXITCODE -ne 0) { throw '更新未确认，请核对设备状态' }
 
 ## 复现边界
 
-本仓库的原生 Metal 样例已在 Windows 上验证编译、链接、生成 IPA、生成 dSYM 与离线断点。另一份已授权的大型 UE 开发包验证了 Windows 替换主程序、18 个框架处理、个人签装后的状态读取、USB 连接、游戏线程和渲染线程断点及分离。该 UE 二进制和 dSYM 来自已有构建，未据此推断所有 UE 分支都能直接在 Windows 编译。Metal 样例没有安装到已满额的手机。
+本仓库的原生 Metal 样例已在 Windows 上验证编译、链接、生成 IPA、生成 dSYM 与离线断点。Metal 样例没有安装到已满额的手机。
+
+大型 UE 项目分两路验证。已有个人开发版使用配套主程序和 dSYM，在 Windows 上验证了 18 个框架处理、签装后状态、USB 连接、同 PID 切回前台、游戏线程和渲染线程断点及分离。另一份使用已适配的 UBT 在 Windows 本地编译并链接。改动一个 C++ 文件后实测只执行编译、链接、写入目标元数据三个动作。为十个模块生成部分 dSYM，验证了函数及文件行断点。该新程序尚未完成真机签装，无法据此确认增量安装或新代码的运行结果。
 
 离线回归使用 `python -m unittest discover -s tests`。测试用合成 Mach-O、临时目录和模拟设备，不需要签名证书或手机。

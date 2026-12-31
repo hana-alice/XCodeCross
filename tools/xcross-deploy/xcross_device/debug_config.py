@@ -66,6 +66,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="resources 或 code-update 仅离线检查")
     p.add_argument("--renew-profile", action="store_true", help="仅 code-update，允许同时更新同团队同权限的开发描述文件")
     p.add_argument("--frameworks-only", action="store_true", help="extract 仅展开框架，不写入 binary")
+    p.add_argument("--foreground", action="store_true", help="smoke/attach 附加前请求把已有调试进程切回前台")
     for key, help_text in {**PATHS, **TEXT}.items():
         flags = ["--" + key.replace("_", "-")]
         if key == "breakpoint":
@@ -106,6 +107,10 @@ def load_config(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("--renew-profile 仅适用于 code-update。")
     if args.frameworks_only and args.action != "extract":
         raise ValueError("--frameworks-only 仅适用于 extract。")
+    if args.foreground:
+        if args.action not in ("smoke", "attach"):
+            raise ValueError("--foreground 仅适用于 smoke 或 attach。")
+        config["foreground"] = True
     if args.json and args.action == "attach":
         raise ValueError("attach 是交互命令。自动验证请使用 smoke --json。")
     for key in (*PATHS, *TEXT, "allow_team_suffix", "timeout"):
