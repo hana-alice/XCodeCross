@@ -296,6 +296,10 @@ if ($LASTEXITCODE -ne 0) { throw '更新未确认，请核对设备状态' }
 & $xc debug --help
 ```
 
+## 6. 复用同一配置录制性能
+
+在配置里明确填写 `installed_bundle_id`、`executable` 和字符串 `build_number`。结束断点调试、让应用继续运行后，用 `& $xc instruments record --config $cfg --schedule --gauges` 录制。采样不会执行配置中的下载、编译、签装或资源同步命令。详见[Windows 性能采集指南](windows-ios-instruments.md)。
+
 ## 故障定位
 
 例如，`FBSOpenApplicationServiceErrorDomain(1) RequestDenied` 和 `FBSOpenApplicationErrorDomain(3) Security` 只说明系统拒绝了启动。若 SpringBoard 同时显示 `Profile Needs Network Validation`，先验证设备信任，再重试原 App。该组合曾在已具备调试签名的应用上出现，完成信任后无需重新编译或重签。
